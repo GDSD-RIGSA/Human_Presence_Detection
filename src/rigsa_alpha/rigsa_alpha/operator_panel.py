@@ -6,20 +6,24 @@ import time
 from datetime import datetime
 
 import rclpy
+from builtin_interfaces.msg import Time as TimeMsg
+from geometry_msgs.msg import TwistStamped
 from python_qt_binding.QtCore import Qt, QTimer
 from python_qt_binding.QtGui import QBrush, QColor, QFont
+from nav_msgs.msg import Path
 from python_qt_binding.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFrame,
-                                         QHBoxLayout, QHeaderView, QLabel, QPushButton,
+                                         QHBoxLayout, QHeaderView, QLabel, QPushButton, QTabWidget,
                                          QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from rigsa_alpha.common import RADAR_FRAME, read_cloud
+from rigsa_alpha.common import RADAR_FRAME, quat_to_yaw, read_cloud
 from rigsa_alpha.event_store import DEFAULT_DSN, DEFAULT_SQLITE, EventStore
 from rigsa_alpha.radar_plot import STALE_S, RadarPlot, radar_xy
+from rigsa_alpha.route_plot import RoutePlot
 
 STYLE = {
     'new': ('#c62828', 'Person detected'),
@@ -29,6 +33,17 @@ STYLE = {
 }
 STATUS_TEXT = {'new': 'NEW', 'ack': 'ACK', 'false_alarm': 'FALSE ALARM'}
 STATUS_COLOR = {'new': '#d32f2f', 'ack': '#2e7d32', 'false_alarm': '#757575'}
+SCAN_PHASE_TEXT = {
+    'moving': 'Moving — scan unavailable',
+    'turning': 'Turning — scan unavailable',
+    'settling': 'Settling — scan unavailable',
+    'ready': 'Stopped and ready to scan',
+    'requesting': 'Scan requested',
+    'scanning': 'Scanning — robot held stationary',
+    'parked_scan': 'Scanning while parked — press Stop scan to continue',
+    'stopping_scan': 'Stopping scan — robot held stationary',
+    'finished': 'Route complete',
+}
 
 
 class OperatorPanel(QWidget):
@@ -54,6 +69,18 @@ class OperatorPanel(QWidget):
         node.create_subscription(String, '/tracks', self.on_tracks, 10)
         node.create_subscription(String, '/event_log/status', self.on_log_status, 10)
         node.create_subscription(String, '/alerts/ack', self.on_ack, 10)
+        self.route_epoch = None
+        self.scan_path = None
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        node.create_subscription(Path, '/sim/route/plan', self.on_route_plan, latched)
+        node.create_subscription(Path, '/sim/route/origin', self.on_free_drive_origin, latched)
+        self.drive_pub = node.create_publisher(TwistStamped, '/sim/route/drive', 10)
+        self.was_driving = False
+        self.last_drive = 0.0
+        node.create_subscription(Path, '/sim/route/scans', self.on_route_scans, latched)
+        self.scan_request_pub = node.create_publisher(TimeMsg, '/sim/route/request_scan', 10)
+        self.parked_scan_pub = node.create_publisher(TimeMsg, '/sim/route/request_parked_scan', 10)
+        self.stop_scan_pub = node.create_publisher(TimeMsg, '/sim/route/stop_parked_scan', 10)
 
         self.setWindowTitle('RIGSA Operator – Radar & Alerts')
         self.resize(1100, 700)
@@ -61,8 +88,11 @@ class OperatorPanel(QWidget):
         root = QHBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(18)
+        self.views = QTabWidget()
+        root.addWidget(self.views, 3)
         radar_page = QWidget()
-        root.addWidget(radar_page, 3)
+        self.views.addTab(radar_page, 'Radar')
+        self.route_plot = RoutePlot()
         scope = QVBoxLayout(radar_page)
         title = QLabel('Radar view · live track positions')
         title.setFont(QFont('Sans', 14, QFont.Bold))
@@ -76,6 +106,43 @@ class OperatorPanel(QWidget):
                         'Gray: false alarm')
         legend.setWordWrap(True)
         scope.addWidget(legend)
+        self.route_page = QWidget()
+        route_layout = QVBoxLayout(self.route_page)
+        route_layout.addWidget(self.route_plot, 1)
+        route_legend = QLabel('Dashed: planned · Cyan: observed · Gold circle: scan stop\n'
+                              'White arrow: B2 now · Gold arrow: B2 at selected alert · '
+                              'Pink: estimated person')
+        route_legend.setWordWrap(True)
+        self.drive_tools = QWidget()
+        drive_bar = QHBoxLayout(self.drive_tools)
+        drive_bar.setContentsMargins(0, 0, 0, 0)
+        overview = QPushButton('Arena overview')
+        overview.clicked.connect(self.route_plot.overview)
+        follow = QPushButton('Follow B2')
+        follow.clicked.connect(self.route_plot.recenter)
+        controls = QLabel('Click map, hold WASD or arrows to drive · Scroll to zoom · Drag to pan')
+        controls.setWordWrap(True)
+        drive_bar.addWidget(overview)
+        drive_bar.addWidget(follow)
+        drive_bar.addWidget(controls, 1)
+        self.drive_tools.hide()
+        route_layout.addWidget(self.drive_tools)
+        route_layout.addWidget(route_legend)
+        scan_controls = QHBoxLayout()
+        self.scan_button = QPushButton('Scan once')
+        self.parked_button = QPushButton('Scan while parked')
+        self.scan_button.setEnabled(False)
+        self.scan_button.hide()
+        self.scan_button.clicked.connect(self.request_scan)
+        self.parked_button.hide()
+        self.parked_button.clicked.connect(self.toggle_parked_scan)
+        self.scan_status = QLabel()
+        self.scan_status.setWordWrap(True)
+        self.scan_status.hide()
+        scan_controls.addWidget(self.scan_button)
+        scan_controls.addWidget(self.parked_button)
+        scan_controls.addWidget(self.scan_status, 1)
+        route_layout.addLayout(scan_controls)
         lay = QVBoxLayout()
         root.addLayout(lay, 2)
         lay.setSpacing(14)
@@ -161,6 +228,118 @@ class OperatorPanel(QWidget):
         except ValueError:
             return
         self.last_status = time.monotonic()
+        self.refresh_scan_control(self.last_status)
+
+    def refresh_scan_control(self, now):
+        phase = self.status.get('manual_scan_phase')
+        show = phase in SCAN_PHASE_TEXT
+        self.scan_button.setVisible(show)
+        self.parked_button.setVisible(show)
+        self.scan_status.setVisible(show)
+        fresh = now - self.last_status < STALE_S
+        self.scan_button.setEnabled(fresh and phase == 'ready')
+        self.parked_button.setEnabled(fresh and phase in ('ready', 'parked_scan'))
+        self.parked_button.setText('Stop scan' if phase == 'parked_scan' else 'Scan while parked')
+        if show:
+            self.scan_status.setText(SCAN_PHASE_TEXT[phase] if fresh else
+                                     'Robot status stale — scan unavailable')
+
+    def request_scan(self):
+        self.send_scan_action('ready', self.scan_request_pub)
+
+    def toggle_parked_scan(self):
+        if self.status.get('manual_scan_phase') == 'parked_scan':
+            self.send_scan_action('parked_scan', self.stop_scan_pub)
+        else:
+            self.send_scan_action('ready', self.parked_scan_pub)
+
+    def send_scan_action(self, required_phase, publisher):
+        now = time.monotonic()
+        if (self.status.get('manual_scan_phase') != required_phase
+                or now - self.last_status >= STALE_S):
+            return
+        self.status['manual_scan_phase'] = 'requesting'
+        self.refresh_scan_control(now)
+        publisher.publish(self.node.get_clock().now().to_msg())
+
+    def on_route_plan(self, msg):
+        self.open_route(msg, free_drive=False)
+
+    def on_free_drive_origin(self, msg):
+        self.open_route(msg, free_drive=True)
+
+    def open_route(self, msg, free_drive):
+        epoch = Time.from_msg(msg.header.stamp).nanoseconds
+        if msg.header.frame_id != 'map' or not msg.poses or epoch == self.route_epoch:
+            return
+        self.route_epoch = epoch
+        plot = self.route_plot
+        plot.plan = self.path_points(msg)
+        plot.free_drive = free_drive
+        self.drive_tools.setVisible(free_drive)
+        plot.observed.clear()
+        plot.robot = None
+        if self.views.indexOf(self.route_page) < 0:
+            self.views.addTab(self.route_page, 'Arena map' if free_drive else 'Waypoint map')
+            self.views.setCurrentWidget(self.route_page)
+            self.layout().setStretch(0, 4)
+            self.layout().setStretch(1, 2)
+            self.showMaximized()
+        if free_drive:
+            plot.recenter()
+        self.refresh_scan_stops()
+        self.show_event_location()
+
+    def drive_tick(self, now):
+        plot = self.route_plot
+        if not plot.free_drive or now - self.last_drive < 0.05:
+            return
+        self.last_drive = now
+        linear, angular = (plot.drive_axes() if plot.hasFocus() and self.isActiveWindow()
+                           and self.views.currentWidget() is self.route_page
+                           and now - self.last_status < STALE_S else (0, 0))
+        if linear or angular or self.was_driving:
+            cmd = TwistStamped()
+            cmd.header.stamp = self.node.get_clock().now().to_msg()
+            cmd.twist.linear.x, cmd.twist.angular.z = float(linear), float(angular)
+            self.drive_pub.publish(cmd)
+        self.was_driving = bool(linear or angular)
+
+    @staticmethod
+    def path_points(msg):
+        return tuple((pose.pose.position.x, pose.pose.position.y) for pose in msg.poses)
+
+    def on_route_scans(self, msg):
+        if msg.header.frame_id == 'map':
+            self.scan_path = msg
+            self.refresh_scan_stops()
+
+    def refresh_scan_stops(self):
+        epoch = self.route_epoch
+        scans = self.scan_path
+        self.route_plot.scans = (() if epoch is None or scans is None else
+                                 tuple((p.pose.position.x, p.pose.position.y) for p in scans.poses
+                                       if Time.from_msg(p.header.stamp).nanoseconds >= epoch))
+        self.route_plot.update()
+
+    def refresh_route_pose(self):
+        if self.route_epoch is None:
+            return
+        try:
+            tf = self.tf_buffer.lookup_transform('map', 'base_link', Time())
+        except TransformException:
+            return
+        if Time.from_msg(tf.header.stamp).nanoseconds < self.route_epoch:
+            return
+        p = tf.transform.translation
+        plot = self.route_plot
+        pose = (p.x, p.y, quat_to_yaw(tf.transform.rotation))
+        if pose == plot.robot:
+            return
+        plot.robot = pose
+        if not plot.observed or math.dist(pose[:2], plot.observed[-1]) >= 0.05:
+            plot.observed.append(pose[:2])
+        plot.update()
 
     def on_radar(self, msg):
         self.radar_msgs += 1
@@ -303,13 +482,29 @@ class OperatorPanel(QWidget):
         rows = self.table.selectionModel().selectedRows()
         return rows[0].row() if rows else None
 
+    def refresh_route_events(self, selected_row):
+        if self.route_epoch is None:
+            return
+        pins = []
+        for row in self.history_rows:
+            row_id, _, event, _, detected, _, _, _, rx, ry, yaw, px, py = row
+            if isinstance(detected, str):
+                detected = datetime.fromisoformat(detected)
+            if round(detected.timestamp() * 1e9) >= self.route_epoch:
+                pins.append((row_id, event, rx, ry, yaw, px, py))
+        self.route_plot.events = tuple(pins)
+        self.route_plot.selected_event = selected_row[0] if selected_row else None
+        self.route_plot.update()
+
     def show_event_location(self):
         self.refresh_actions()
         if not self.history_rows:
+            self.refresh_route_events(None)
             self.event_location.setText('No saved detection location yet')
             return
         row = self.selected_history_row()
         selected = self.history_rows[0 if row is None else row]
+        self.refresh_route_events(selected)
         _, _, event, track, _, _, _, _, rx, ry, yaw, px, py = selected
         robot = (f'x {rx:.2f} m, y {ry:.2f} m, heading {math.degrees(yaw):.0f}°'
                  if None not in (rx, ry, yaw) else 'unknown')
@@ -365,6 +560,7 @@ class OperatorPanel(QWidget):
         for row_id in expired:
             del self.pending_history_actions[row_id]
         self.refresh_actions()
+        self.refresh_scan_control(now)
         if now - self.radar_t >= 2.0:
             self.radar_hz = self.radar_msgs / (now - self.radar_t)
             self.radar_msgs, self.radar_t = 0, now
@@ -394,9 +590,11 @@ class OperatorPanel(QWidget):
     def spin(self):
         rclpy.spin_once(self.node, timeout_sec=0)
         now = time.monotonic()
+        self.drive_tick(now)
         if now - getattr(self, 'last_plot', 0.0) >= 0.1:
             self.last_plot = now
             self.refresh_plot(now)
+            self.refresh_route_pose()
         if now - getattr(self, 'last_reload', 0.0) > 0.5:
             self.last_reload = now
             self.refresh_footer()

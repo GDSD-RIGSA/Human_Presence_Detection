@@ -19,9 +19,11 @@ from std_msgs.msg import ColorRGBA
 from tf2_ros import StaticTransformBroadcaster
 from visualization_msgs.msg import Marker, MarkerArray
 
-from rigsa_alpha.common import RADAR_FRAME, RADAR_MOUNT, load_map, make_tf, spin
+from rigsa_alpha.common import (
+    DEFAULT_RADAR_MOUNT, RADAR_FRAME, load_map, make_tf, spin)
 from rigsa_alpha.floor import ROOMS
-from rigsa_alpha.mujoco_world import RADAR_HALF_AZ, RADAR_RANGE
+from rigsa_alpha.mujoco_world import RADAR_BOX_SIZE, RADAR_HALF_AZ, RADAR_RANGE
+from rigsa_alpha.scenario import ARENA_X, ARENA_Y
 
 
 class SiteNode(Node):
@@ -34,7 +36,10 @@ class SiteNode(Node):
         self.declare_parameter('room', False)
         # room test: radar height above the floor, metres
         self.declare_parameter('radar_height', 1.0)
+        self.radar_mount = self.declare_parameter('radar_mount', list(DEFAULT_RADAR_MOUNT)).value
         self.room = self.get_parameter('room').value
+        self.waypoint_demo = self.declare_parameter('waypoint_demo', False).value
+        self.free_drive = self.declare_parameter('free_drive', False).value
         self.radar_height = self.get_parameter('radar_height').value
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
@@ -42,11 +47,13 @@ class SiteNode(Node):
         self.scene_pub = self.create_publisher(MarkerArray, '/rigsa/scene', latched)
         self.static_tf = StaticTransformBroadcaster(self)
         now = self.get_clock().now().to_msg()
-        tfs = [make_tf(now, 'base_link', RADAR_FRAME, RADAR_MOUNT)]
+        tfs = [make_tf(now, 'base_link', RADAR_FRAME, self.radar_mount[:3], self.radar_mount[3:])]
         # the radar stands at the map origin, facing +x, radar_height above the floor
         if self.room:
             tfs.append(make_tf(now, 'map', 'base_link',
-                               (-RADAR_MOUNT[0], 0.0, self.radar_height - RADAR_MOUNT[2])))
+                               (-self.radar_mount[0], -self.radar_mount[1],
+                                self.radar_height - self.radar_mount[2])))
+        if self.room or self.waypoint_demo or self.free_drive:
             self.publish_room()
         else:
             self.publish_map(self.get_parameter('map_yaml').value)
@@ -67,13 +74,17 @@ class SiteNode(Node):
 
     def publish_room(self, res=0.05):
         """All-free grid covering the radar's field of view: nothing is masked as a wall."""
-        w, h = int(14.0 / res), int(16.0 / res)
+        if self.free_drive:
+            x_min, y_min, x_max = -ARENA_X, -ARENA_Y, ARENA_X
+        else:
+            x_min, y_min, x_max = (-8.0 if self.waypoint_demo else -2.0), -8.0, 12.0
+        w, h = round((x_max - x_min) / res), round(-2 * y_min / res)
         m = OccupancyGrid()
         m.header.frame_id = 'map'
         m.header.stamp = self.get_clock().now().to_msg()
         m.info.resolution = res
         m.info.width, m.info.height = w, h
-        m.info.origin.position.x, m.info.origin.position.y = -2.0, -8.0
+        m.info.origin.position.x, m.info.origin.position.y = x_min, y_min
         m.info.origin.orientation.w = 1.0
         m.data = [0] * (w * h)
         self.map_pub.publish(m)
@@ -89,7 +100,7 @@ class SiteNode(Node):
     def scene_markers(self, robot_box):
         arr = MarkerArray()
         radar = self.marker('robot', 1, Marker.CUBE, RADAR_FRAME)
-        radar.scale.x, radar.scale.y, radar.scale.z = 0.08, 0.2, 0.12
+        radar.scale.x, radar.scale.y, radar.scale.z = RADAR_BOX_SIZE
         radar.color = ColorRGBA(r=0.0, g=0.9, b=0.46, a=1.0)
         name = self.marker('robot', 2, Marker.TEXT_VIEW_FACING, 'base_link')
         name.text, name.scale.z = 'radar' if self.room else 'B2', 0.6
@@ -102,8 +113,7 @@ class SiteNode(Node):
             body.color = ColorRGBA(r=0.95, g=0.55, b=0.1, a=1.0)
             arr.markers.append(body)
 
-        # radar field of view, drawn flat on the floor (the floor is about RADAR_MOUNT z + body
-        # height below)
+        # Draw the field of view in the radar's azimuth plane so it follows the boresight.
         fov = self.marker('radar_fov', 0, Marker.TRIANGLE_LIST, RADAR_FRAME)
         fov.scale.x = fov.scale.y = fov.scale.z = 1.0
         fov.color = ColorRGBA(r=0.0, g=0.9, b=0.46, a=0.12)
@@ -111,14 +121,15 @@ class SiteNode(Node):
         edge.scale.x = 0.04
         edge.color = ColorRGBA(r=0.0, g=0.9, b=0.46, a=0.7)
         arc = [math.radians(-RADAR_HALF_AZ + 2 * RADAR_HALF_AZ * k / 30) for k in range(31)]
-        z = -self.radar_height if self.room else -0.64
+        z = -self.radar_height if self.room else 0.0
         pts = [Point(x=RADAR_RANGE * math.cos(a), y=RADAR_RANGE * math.sin(a), z=z) for a in arc]
         for p1, p2 in zip(pts, pts[1:]):
             fov.points += [Point(z=z), p1, p2]
         edge.points = [Point(z=z)] + pts + [Point(z=z)]
         arr.markers += [fov, edge]
 
-        for i, (label, x, y) in enumerate([] if self.room else ROOMS):
+        for i, (label, x, y) in enumerate(
+                () if self.room or self.waypoint_demo or self.free_drive else ROOMS):
             t = self.marker('rooms', i, Marker.TEXT_VIEW_FACING)
             t.text, t.scale.z = label, 0.6
             t.color = ColorRGBA(r=0.6, g=0.6, b=0.6, a=1.0)

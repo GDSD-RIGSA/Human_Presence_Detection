@@ -10,6 +10,7 @@ RADAR_FRAME = 'radar_link'
 # radar_link
 # radar_link in base_link, metres: on the B2's nose, facing forward
 RADAR_MOUNT = (0.52, 0.0, 0.06)
+DEFAULT_RADAR_MOUNT = (*RADAR_MOUNT, 0.0, 0.0, 0.0, 1.0)
 
 # Fields published on /radar/points, same names the TI mmWave ROS driver uses (+ radial velocity)
 CLOUD_FIELDS = ('x', 'y', 'z', 'intensity', 'velocity')
@@ -152,3 +153,12 @@ def make_tf(stamp, parent, child, xyz, quat_xyzw=(0.0, 0.0, 0.0, 1.0)):
 def yaw_quat(yaw):
     """(x, y, z, w) quaternion for a rotation about z."""
     return (0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2))
+
+
+def rpy_quat(roll, pitch, yaw):
+    """ROS fixed-axis roll, pitch and yaw in radians, as an (x, y, z, w) quaternion."""
+    sr, cr = math.sin(roll / 2), math.cos(roll / 2)
+    sp, cp = math.sin(pitch / 2), math.cos(pitch / 2)
+    sy, cy = math.sin(yaw / 2), math.cos(yaw / 2)
+    return (sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy)

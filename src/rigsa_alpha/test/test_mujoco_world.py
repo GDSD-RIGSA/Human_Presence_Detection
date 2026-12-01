@@ -52,13 +52,26 @@ def test_building_geoms_one_box_per_wall_and_piece_of_furniture():
     assert 'name="furniture0"' in geoms[2]
 
 
-def test_building_geoms_wall_length_position_and_heading():
+def test_building_geoms_wall_length_and_position():
     # Arrange / Act: a 4 m wall along y at x = 4
     (geom,) = building_geoms([(4, 0, 4, 4)], [])
-    # Assert: centre (4, 2), half length 2 + 0.05 end cap, turned 90 degrees
+    # Assert: centre (4, 2), half length 2 + 0.05 end cap
     assert 'pos="4.000 2.000' in geom
     assert 'size="2.050 0.05 ' in geom
-    assert 'euler="0 0 90.00"' in geom
+
+
+@pytest.mark.parametrize('angle', ['degree', 'radian'])
+def test_building_geoms_wall_heading_does_not_depend_on_the_angle_unit(angle):
+    # Arrange: a 4 m wall along y; unitree's b2.xml sets <compiler angle="radian"/>, which then
+    # applies to the whole merged world
+    (geom,) = building_geoms([(4, 0, 4, 4)], [])
+    model = mujoco.MjModel.from_xml_string(
+        '<mujoco><compiler angle="%s"/><worldbody>%s</worldbody></mujoco>' % (angle, geom))
+    data = mujoco.MjData(model)
+    # Act
+    mujoco.mj_forward(model, data)
+    # Assert: the wall's long side (the box's x axis) points along y
+    assert data.geom_xmat[0].reshape(3, 3)[:, 0] == pytest.approx([0, 1, 0], abs=1e-4)
 
 
 def test_building_geoms_shift_moves_everything():

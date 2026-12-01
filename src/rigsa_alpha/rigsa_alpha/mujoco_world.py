@@ -30,6 +30,7 @@ JOINTS = ['%s_%s_joint' % (leg, j)
 RADAR_RANGE = 10.0           # m
 RADAR_HALF_AZ = 60.0         # deg
 RADAR_HALF_EL = 15.0         # deg
+RADAR_BOX_SIZE = (0.08, 0.2, 0.12)  # full dimensions, also used by the RViz marker
 RADAR_HZ = 10.0
 AZ_STEP, EL_STEP = 1.5, 5.0  # ray grid, deg
 P_DETECT = {'person': 0.6, 'wall': 0.035, 'furniture': 0.06, 'floor': 0.004}
@@ -45,11 +46,13 @@ def building_geoms(walls, furniture, dx=0.0, dy=0.0):
     g = []
     for i, (x1, y1, x2, y2) in enumerate(walls):
         x1, y1, x2, y2 = x1 + dx, y1 + dy, x2 + dx, y2 + dy
-        length, yaw = math.hypot(x2 - x1, y2 - y1), math.degrees(math.atan2(y2 - y1, x2 - x1))
+        length, yaw = math.hypot(x2 - x1, y2 - y1), math.atan2(y2 - y1, x2 - x1)
+        # quat, not euler: unitree's b2.xml sets <compiler angle="radian"/> for the whole model,
+        # which read an euler of 90 (degrees) as 90 rad and turned the walls diagonal
         g.append('<geom name="wall%d" type="box" pos="%.3f %.3f %.3f" size="%.3f 0.05 %.3f" '
-                 'euler="0 0 %.2f" rgba="0.82 0.82 0.80 1"/>'
+                 'quat="%.6f 0 0 %.6f" rgba="0.82 0.82 0.80 1"/>'
                  % (i, (x1 + x2) / 2, (y1 + y2) / 2, WALL_H / 2, length / 2 + 0.05, WALL_H / 2,
-                    yaw))
+                    math.cos(yaw / 2), math.sin(yaw / 2)))
     for i, (x, y, w, h) in enumerate(furniture):
         g.append('<geom name="furniture%d" type="box" pos="%.2f %.2f %.2f" size="%.2f %.2f %.2f" '
                  'rgba="0.55 0.42 0.3 1"/>'
@@ -85,7 +88,9 @@ def simple_b2():
       <freejoint name="floating_base_joint"/>
       <geom type="box" size="0.5 0.2 0.11" rgba="0.24 0.25 0.27 1" group="2"/>
       <geom type="box" pos="0.5 0 0.02" size="0.06 0.14 0.08" rgba="0.12 0.12 0.13 1"
-            group="2"/>{legs}
+            group="2"/>
+      <geom name="lidar" type="cylinder" pos="0.34218 0 0.15851" size="0.076 0.08"
+            rgba="0.15 0.15 0.15 1" group="2"/>{legs}
     </body>'''.format(legs=''.join(legs))
 
 
@@ -98,7 +103,7 @@ def people_bodies(n):
     </body>'''.format(i=i) for i in range(n))
 
 
-def build_mjcf(walls, furniture, n_people, b2_xml=None):
+def build_mjcf(walls, furniture, n_people, b2_xml=None, radar_mount=None):
     world = '\n    '.join(building_geoms(walls, furniture)) + people_bodies(n_people)
     extras = ('<visual><global offwidth="1280" offheight="720"/>'
               '<headlight ambient="0.45 0.45 0.45"/></visual>\n'
@@ -117,9 +122,18 @@ def build_mjcf(walls, furniture, n_people, b2_xml=None):
         # window title
         xml = re.sub(r'<mujoco model="[^"]*"', '<mujoco model="RIGSA radar world"', xml, count=1)
         xml = xml.replace('<worldbody>', '<worldbody>\n    %s\n    %s' % (floor, world), 1)
-        return xml.replace('</mujoco>', extras + '</mujoco>')
-    return ('<mujoco model="RIGSA radar world">\n  %s  <worldbody>\n    %s\n    %s%s\n'
-            '  </worldbody>\n</mujoco>' % (extras, floor, world, simple_b2()))
+        xml = xml.replace('</mujoco>', extras + '</mujoco>')
+    else:
+        xml = ('<mujoco model="RIGSA radar world">\n  %s  <worldbody>\n    %s\n    %s%s\n'
+               '  </worldbody>\n</mujoco>' % (extras, floor, world, simple_b2()))
+    if radar_mount is not None:
+        x, y, z, qx, qy, qz, qw = radar_mount
+        half = ' '.join(str(d / 2) for d in RADAR_BOX_SIZE)
+        box = (f'\n      <geom name="rigsa_radar" type="box" size="{half}" '
+               f'pos="{x} {y} {z}" quat="{qw} {qx} {qy} {qz}" rgba="0 0.9 0.46 1" '
+               'group="2" contype="0" conaffinity="0" mass="0"/>')
+        xml = re.sub(r'<body\b[^>]*\bname="base_link"[^>]*>', lambda m: m[0] + box, xml, count=1)
+    return xml
 
 
 def multi_ray(m, d, origin, vecs, geomgroup, geomid, dist, n, cutoff):
@@ -133,9 +147,10 @@ def multi_ray(m, d, origin, vecs, geomgroup, geomid, dist, n, cutoff):
 class World:
     """Holds the MuJoCo model; people and the B2 copy are moved from outside, then radar scans."""
 
-    def __init__(self, walls, furniture, n_people, b2_xml=None, seed=None):
+    def __init__(self, walls, furniture, n_people, b2_xml=None, seed=None, radar_mount=None):
         self.full_b2 = bool(b2_xml and os.path.exists(b2_xml))
-        self.model = mujoco.MjModel.from_xml_string(build_mjcf(walls, furniture, n_people, b2_xml))
+        self.model = mujoco.MjModel.from_xml_string(
+            build_mjcf(walls, furniture, n_people, b2_xml, radar_mount))
         self.data = mujoco.MjData(self.model)
         self.rng = np.random.default_rng(seed)
         m = self.model

@@ -63,6 +63,7 @@ class FakeWorld:
 
 class FakeSim:
     on_joints = RadarSim.on_joints
+    scan_allowed = RadarSim.scan_allowed
     lookup = RadarSim.lookup
     people = RadarSim.people
     set_robot = RadarSim.set_robot
@@ -78,6 +79,11 @@ class FakeSim:
         self.warned = False
         self.viewer = None
         self.last_origin = None
+        self.stop_scan = False
+        self.waypoint_demo = False
+        self.manual_scan = False
+        self.free_drive = False
+        self.patrol_epoch = None
         self.t0 = 0.0
         self.log = FakeLogger()
         self.tf_buffer = SimpleNamespace(lookup_transform=self._lookup)
@@ -240,11 +246,12 @@ def test_set_robot_converts_the_rotation_matrix_to_a_wxyz_quaternion(yaw):
     sim.set_robot(T)
     # Assert
     quat = sim.world.calls[0][2]
-    assert quat == pytest.approx([math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)], abs=1e-9)
+    expected = [math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)]
+    assert abs(np.dot(quat, expected)) == pytest.approx(1.0)
 
 
-def test_set_robot_half_turn_does_not_divide_by_zero():
-    # Arrange: trace of the rotation is -1, so w is about 0 (the code floors it)
+def test_set_robot_half_turn_keeps_the_model_facing_backward():
+    # Arrange: trace of a half-turn's rotation matrix is -1.
     sim = FakeSim()
     T = np.eye(4)
     T[:3, :3] = np.diag([-1.0, -1.0, 1.0])
@@ -252,7 +259,8 @@ def test_set_robot_half_turn_does_not_divide_by_zero():
     sim.set_robot(T)
     # Assert
     quat = sim.world.calls[0][2]
-    assert all(math.isfinite(v) for v in quat)
+    assert abs(quat[3]) == pytest.approx(1.0)
+    assert quat[:3] == pytest.approx([0.0, 0.0, 0.0])
 
 
 # ------------------------------------------------------------ world_lock and draw
@@ -466,3 +474,15 @@ def test_step_sensor_speed_is_the_movement_since_the_last_frame_times_the_rate()
     sim.step()
     # Assert
     assert sim.world.calls[-1][3] == pytest.approx([0.05 * RADAR_HZ, 0.0, 0.0])
+
+
+def test_stop_scan_rejects_a_scan_pose_when_the_patrol_has_resumed():
+    sim = step_sim()
+    sim.stop_scan = True
+    sim.patrol_epoch = 0
+    walk = math.dist(*scenario.PATROL) / (scenario.PATROL_SPEED * scenario.PATROL_SEGMENTS)
+    end = int((walk + scenario.SETTLE_S + scenario.SCAN_S) * 1e9)
+    pose_sec, pose_ns = divmod(end - 50_000_000, 1_000_000_000)
+    pose_stamp = Time(sec=pose_sec, nanosec=pose_ns)
+    assert sim.scan_allowed(pose_stamp, SimpleNamespace(nanoseconds=end - 10_000_000))
+    assert not sim.scan_allowed(pose_stamp, SimpleNamespace(nanoseconds=end + 10_000_000))
