@@ -5,6 +5,7 @@
   <description>RIGSA alpha demo: Unitree B2 in unitree_mujoco with a simulated mmWave radar, radar-only person detection and tracking, alerts stored in a PostgreSQL event log, RViz2 + Qt operator panel.</description>
   <maintainer email="rigsa@example.com">RIGSA Robotics</maintainer>
   <license>MIT</license>
+  <exec_depend>builtin_interfaces</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>

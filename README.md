@@ -32,6 +32,65 @@ Without MuJoCo or `python_qt_binding`, `src/rigsa_alpha/test/conftest.py` leaves
 
 `.github/workflows/tests.yml` runs two jobs on every push and pull request: `lint` (`ament_flake8 src`) and `test` (colcon build and test against a `postgres:14` service, with the same Qt and MuJoCo packages). Current state: 339 tests, 0 failures, 0 skipped.
 
+## Scripted B2: stop and scan
+
+With the workspace built and sourced, run the simulated patrol with the MuJoCo viewer:
+
+```bash
+ros2 launch rigsa_alpha alpha.launch.py robot:=scripted radar:=sim \
+  radar_gui:=true rviz:=false panel:=false event_log:=false
+```
+
+The B2 walks 2 m, settles for 0.5 s, scans for 3 s, and moves again.
+`/radar/points` is silent while walking, settling, or turning. The launch log
+shows the patrol phase. Use `stop_scan:=false` for the continuous-scanning
+patrol or `patrol:=false` for the stationary sentry mode. This is a scripted
+simulation, not a motion interlock for the physical B2.
+
+The green radar box above the LiDAR is a visual placeholder. The mount can be
+repositioned by relaunching with `radar_x/y/z` (metres) and
+`radar_roll/pitch/yaw` (degrees), all relative to `base_link`. For example,
+append `radar_z:=0.34 radar_yaw:=18.0`. The box, RViz marker and scan rays use
+the same mount pose. The stock viewer does not edit that fixed mount by dragging.
+
+### L-shaped waypoint demo
+
+```bash
+ros2 launch rigsa_alpha alpha.launch.py robot:=scripted radar:=sim \
+  waypoint_demo:=true seed:=17 panel:=true event_log:=true rviz:=false
+```
+
+The B2 travels 4 m north, settles and scans, then turns left and travels
+2 m west to the second scan stop. The run ends parked at the second stop.
+The panel opens the **Waypoint map** tab: planned route, pose-derived trail,
+scan stops, and saved alert positions on a local grid. Select an event to
+highlight the B2's pose and the estimated person location at detection time.
+Add `radar_gui:=true` to watch the same route in MuJoCo.
+
+Add `manual_scan:=true` to test operator-triggered scanning. **Waypoint map**
+opens maximized with a wider map pane and the alert history alongside it.
+At each settled waypoint, **Scan once** runs for three seconds, while
+**Scan while parked** streams until **Stop scan** is pressed. Start controls
+are disabled during movement, settling, or scanning, and when robot status is
+stale. After scanning ends the scripted B2 continues or parks at the final
+stop. These controls are simulation-only, not a physical radar interlock.
+
+### Free-drive arena
+
+```bash
+ros2 launch rigsa_alpha alpha.launch.py robot:=scripted radar:=sim \
+  free_drive:=true seed:=17 panel:=true event_log:=true rviz:=false
+```
+
+In the 40 m × 32 m **Arena map**, click the map and hold **W/S** to drive
+forward/back or **A/D** to turn (arrow keys also work). Release to stop.
+Wheel zooms, drag pans, **Arena overview** fits the arena, and **Follow B2**
+recenters it. Choose any stop, wait for **Stopped and ready to scan**, then
+use **Scan once** or **Scan while parked** / **Stop scan**. Drive input is
+inhibited while scanning. The cyan trail comes from TF; scan markers and
+saved alert pins stay in map coordinates. There is no predefined route.
+This keyboard-controlled arena is simulation-only.
+
 ## Operator panel from a radar recording
 
 With the workspace built and sourced, run from the repo root on a machine

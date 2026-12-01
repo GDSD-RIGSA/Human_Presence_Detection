@@ -7,6 +7,8 @@
                    Also starts b2_radar's b2_bridge (RIG-47) and b2_sim_control's stand node
                    (stand:=false to skip).
   robot:=scripted  no unitree stack needed: a scripted B2 patrols the hallway
+                   (patrol:=false: it stands still at the sentry post, e.g. to film it)
+                   (stop_scan:=true with simulated radar: stop briefly to scan, then resume)
   detector_params:=<yaml>  detector overrides, e.g. share/rigsa_alpha/params/room_improved.yaml
                            (room mode)
   robot:=replay    no simulation: play a recorded bag in a second terminal (ros2 bag play <bag>)
@@ -20,6 +22,8 @@ same options as robot:=none) or bag (bag:=<rosbag2 folder with /radar/points>, b
 With robot:=unitree or scripted, radar:=real / bag put the recorded or live radar on the B2's nose.
 view:=2d (default, top-down) or 3d (orbit camera behind the B2).
 wall_mask:=auto (default: the map's walls hide points only with the simulated radar), true, false.
+For radar:=sim, radar_x/y/z (metres) and radar_roll/pitch/yaw (degrees) set the mount in base_link.
+Stop-and-scan applies only to a scripted patrol with a simulated radar.
 
 event_log / panel: auto (default) starts the event logger and operator panel only when the event
 log (rigsa_alpha.event_store) is installed; true / false to force.
@@ -28,6 +32,7 @@ rviz:=false, panel:=false, evaluate:=false, operator:=<name>, seed:=<n>,
 b2_xml:=<path to unitree_robots/b2/b2.xml>,
 db_dsn:="host=localhost port=5432 dbname=rigsa user=rigsa password=rigsa"
 """
+import math
 import os
 
 from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
@@ -35,7 +40,8 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch_ros.actions import Node
 
-from rigsa_alpha.scenario import SENTRY_POST
+from rigsa_alpha.common import rpy_quat
+from rigsa_alpha.scenario import SENTRY_POST, TOP_RADAR_XYZ
 
 try:
     from rigsa_alpha.event_store import DEFAULT_DSN
@@ -53,6 +59,8 @@ ROOM_TRACKING = {'gate': 2.0, 'lost_after': 4.0, 'reacquire_s': 15.0, 'reacquire
 
 
 RVIZ = {'2d': 'operator.rviz', '3d': 'demo.rviz'}
+RADAR_MOUNT_ARGS = dict(zip(('radar_x', 'radar_y', 'radar_z', 'radar_roll', 'radar_pitch',
+                            'radar_yaw'), (*TOP_RADAR_XYZ, 0.0, 0.0, 0.0)))
 
 
 def b2_urdf():
@@ -86,9 +94,26 @@ def setup(context):
         radar = 'none'
     share = get_package_share_directory('rigsa_alpha')
     urdf = None if room else b2_urdf()
+    mount = {}
+    if radar == 'sim':
+        x, y, z, roll, pitch, yaw = (float(a[k]) for k in RADAR_MOUNT_ARGS)
+        mount['radar_mount'] = [x, y, z, *rpy_quat(*map(math.radians, (roll, pitch, yaw)))]
+    stop_scan = robot == 'scripted' and radar == 'sim' and on('patrol') and on('stop_scan')
+    waypoint_demo = on('waypoint_demo')
+    free_drive = on('free_drive')
+    if (waypoint_demo or free_drive) and not stop_scan:
+        raise RuntimeError('route demos require robot:=scripted radar:=sim patrol:=true '
+                           'stop_scan:=true')
+    if waypoint_demo and free_drive:
+        raise RuntimeError('choose either waypoint_demo or free_drive')
+    manual_scan = free_drive or on('manual_scan')
+    if manual_scan and not (waypoint_demo or free_drive):
+        raise RuntimeError('manual_scan requires waypoint_demo:=true or free_drive:=true')
     actions = [Node(package='rigsa_alpha', executable='site', output='screen',
                     parameters=[{'robot_box': urdf is None and not room, 'room': room,
-                                 'radar_height': float(a['radar_height'])}])]
+                                 'radar_height': float(a['radar_height']),
+                                 'waypoint_demo': waypoint_demo, 'free_drive': free_drive,
+                                 **mount}])]
     if radar == 'real':
         actions.append(Node(package='rigsa_alpha', executable='radar_driver', output='screen',
                             parameters=[{'radar_cfg': os.path.expanduser(a['radar_cfg']),
@@ -113,12 +138,20 @@ def setup(context):
                                 output='screen'))
     elif robot == 'scripted':
         actions.append(Node(package='rigsa_alpha', executable='scripted_robot',
-                            output='screen'))
+                            output='screen', parameters=[{'patrol': on('patrol'),
+                                                          'stop_scan': stop_scan,
+                                                          'waypoint_demo': waypoint_demo,
+                                                          'free_drive': free_drive,
+                                                          'manual_scan': manual_scan}]))
     if robot in ('unitree', 'scripted') and radar == 'sim':
         actions.append(Node(package='rigsa_alpha', executable='radar_sim', output='screen',
                             parameters=[{'gui': on('radar_gui'),
                                          'b2_xml': os.path.expanduser(a['b2_xml']),
-                                         'seed': int(a['seed'])}]))
+                                         'seed': int(a['seed']), 'stop_scan': stop_scan,
+                                         'waypoint_demo': waypoint_demo,
+                                         'free_drive': free_drive,
+                                         'manual_scan': manual_scan,
+                                         **mount}]))
     actions += [
         Node(package='rigsa_alpha', executable='detector', output='screen',
              parameters=([ROOM_TRACKING] if radar in ('real', 'bag') else [])
@@ -148,6 +181,17 @@ def generate_launch_description():
                               description="'unitree', 'scripted' or 'replay'"),
         DeclareLaunchArgument('stand', default_value='true',
                               description='robot:=unitree: start b2_sim_control stand'),
+        DeclareLaunchArgument('patrol', default_value='true',
+                              description='robot:=scripted: false = stand still at the '
+                                          'sentry post'),
+        DeclareLaunchArgument('stop_scan', default_value='true',
+                              description='stop-and-scan cadence for scripted radar simulation'),
+        DeclareLaunchArgument('waypoint_demo', default_value='false',
+                              description='one-shot L-shaped scripted stop-and-scan route'),
+        DeclareLaunchArgument('free_drive', default_value='false',
+                              description='drive and choose scan stops in a larger arena'),
+        DeclareLaunchArgument('manual_scan', default_value='false',
+                              description='wait for operator Scan at each waypoint'),
         DeclareLaunchArgument('b2_xml', default_value='~/unitree_mujoco/unitree_robots/b2/b2.xml'),
         DeclareLaunchArgument('radar_gui', default_value='false',
                               description='MuJoCo window of the radar world'),
@@ -167,6 +211,8 @@ def generate_launch_description():
                               description='robot:=none: .cfg for the real radar'),
         DeclareLaunchArgument('radar_height', default_value='1.0',
                               description='robot:=none: radar height, m'),
+        *(DeclareLaunchArgument(key, default_value=str(value)) for key, value in
+          RADAR_MOUNT_ARGS.items()),
         DeclareLaunchArgument('cli_port', default_value='/dev/ttyACM0'),
         DeclareLaunchArgument('data_port', default_value='/dev/ttyACM1'),
         DeclareLaunchArgument('radar', default_value='auto',
