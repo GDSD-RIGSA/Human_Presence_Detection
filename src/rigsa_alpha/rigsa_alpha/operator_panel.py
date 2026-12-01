@@ -360,7 +360,8 @@ class OperatorPanel(QWidget):
 
     def refresh_footer(self):
         now = time.monotonic()
-        expired = [row_id for row_id, until in self.pending_history_actions.items() if now >= until]
+        expired = [row_id for row_id, until in self.pending_history_actions.items()
+                   if now >= until]
         for row_id in expired:
             del self.pending_history_actions[row_id]
         self.refresh_actions()
