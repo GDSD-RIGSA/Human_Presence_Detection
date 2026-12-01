@@ -13,6 +13,7 @@
   robot:=none      room test with the real TI AWR1443 on a stand (no robot):
                    radar_cfg:=<.cfg from the TI visualizer>, radar_height:=1.0,
                    cli_port:=/dev/ttyACM0, data_port:=/dev/ttyACM1. No evaluator (no ground truth).
+                   bag:=<rosbag2 folder> selects radar:=bag when radar is auto.
 
 radar:=auto (default: real for robot:=none, sim otherwise), sim, real (the TI AWR1443 over USB,
 same options as robot:=none) or bag (bag:=<rosbag2 folder with /radar/points>, bag_loop:=true).
@@ -76,7 +77,7 @@ def setup(context):
     room = robot == 'none'
     radar = a['radar']
     if radar == 'auto':
-        radar = 'real' if room else 'sim'
+        radar = ('bag' if a['bag'] else 'real') if room else 'sim'
     if radar not in ('sim', 'real', 'bag'):
         raise RuntimeError("radar must be 'auto', 'sim', 'real' or 'bag', not %r" % radar)
     if radar == 'sim' and room:
@@ -171,7 +172,7 @@ def generate_launch_description():
         DeclareLaunchArgument('radar', default_value='auto',
                               description="'auto', 'sim', 'real' or 'bag'"),
         DeclareLaunchArgument('bag', default_value='',
-                              description='rosbag2 folder for radar:=bag'),
+                              description='rosbag2 folder for radar:=bag or robot:=none'),
         DeclareLaunchArgument('bag_loop', default_value='true'),
         DeclareLaunchArgument('view', default_value='2d', description="'2d' or '3d' RViz view"),
         DeclareLaunchArgument('wall_mask', default_value='auto',

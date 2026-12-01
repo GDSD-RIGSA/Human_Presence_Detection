@@ -4,6 +4,7 @@ Runs the real Qt widgets with the offscreen platform (no display) on a fake ROS 
 temporary SQLite event store. Skipped where Qt (python_qt_binding) is not installed.
 """
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -16,7 +17,9 @@ pytest.importorskip('rclpy')
 pytest.importorskip('python_qt_binding.QtWidgets')
 import rclpy  # noqa: E402
 from python_qt_binding.QtWidgets import QApplication  # noqa: E402
+from rclpy.time import Time  # noqa: E402
 from rigsa_alpha import operator_panel  # noqa: E402
+from rigsa_alpha.common import make_tf, yaw_quat  # noqa: E402
 from rigsa_alpha.event_store import EventStore  # noqa: E402
 from rigsa_alpha.operator_panel import OperatorPanel  # noqa: E402
 
@@ -66,6 +69,29 @@ def db_alert(event, track='P1', position=True):
     if position:
         a.update(x=2.5, y=-1.0, distance=3.1, bearing_deg=-20.0)
     return a
+
+
+def test_radar_plot_aligns_map_track_with_radar_heading_and_clears_stale_data(panel):
+    stamp = Time(seconds=2)
+    pose = make_tf(stamp.to_msg(), 'map', 'radar_link', (10, 20, 0), yaw_quat(math.pi / 2))
+    panel.tf_buffer.set_transform_static(pose, 'test')
+    panel.on_radar(None)
+    panel.on_tracks(msg(dict(stamp=2.0, tracks=[
+        dict(track='P1', event=7, x=9.0, y=23.0, state='new')])))
+    panel.on_alert(msg(alert(event=7)))
+    now = time.monotonic()
+    panel.refresh_plot(now)
+
+    plot = panel.radar_plot
+    (forward, left, track, event, _), = plot.tracks
+    assert (forward, left) == pytest.approx((3.0, 1.0))
+    assert (track, event) == ('P1', plot.active_event)
+    assert plot.pixel(forward, left).x() < plot.pixel(0, 0).x()
+    assert plot.pixel(forward, left).y() < plot.pixel(0, 0).y()
+
+    panel.refresh_plot(now + 3.1)
+    assert plot.status == 'Radar data stale'
+    assert not plot.tracks
 
 
 # --------------------------------------------------------------------------- start up
@@ -311,6 +337,17 @@ def test_footer_radar_rate_is_updated_every_two_seconds(panel):
     assert panel.radar_msgs == 0
 
 
+def test_footer_distinguishes_live_radar_frames_from_missing_robot_status(panel):
+    panel.radar_t = time.monotonic() - 2.5
+    panel.on_radar(None)
+    panel.refresh_footer()
+    assert 'Radar input active; no robot status' in panel.footer.text()
+
+    panel.radar_t = time.monotonic() - 2.5
+    panel.refresh_footer()
+    assert 'No data from the robot' in panel.footer.text()
+
+
 def test_footer_radar_rate_is_kept_until_two_seconds_have_passed(panel):
     # Arrange: boundary, 1 s since the last update
     panel.radar_hz = 10.0
@@ -396,6 +433,49 @@ def test_reload_table_lists_the_newest_alert_first(panel, store):
     assert [panel.table.item(r, 1).text() for r in range(3)] == ['P3', 'P2', 'P1']
 
 
+def test_saved_event_location_follows_selected_event_when_an_alert_arrives(panel, store):
+    run = store.start_run('sim')
+    first = db_alert(1)
+    first.update(robot_x=-4.0, robot_y=-0.5, robot_yaw=0.0, x=-1.0, y=0.5)
+    second = db_alert(2, track='P2')
+    second.update(robot_x=4.0, robot_y=0.5, robot_yaw=math.pi, x=1.0, y=-0.5)
+    store.add_alert(run, first)
+    panel.reload_table()
+    panel.table.selectRow(0)
+    store.add_alert(run, second)
+    panel.reload_table()
+    assert 'Robot: x -4.00 m, y -0.50 m, heading 0°' in panel.event_location.text()
+    assert 'Estimated person: x -1.00 m, y 0.50 m' in panel.event_location.text()
+
+    panel.table.selectRow(0)
+    assert 'Robot: x 4.00 m, y 0.50 m, heading 180°' in panel.event_location.text()
+    assert 'Estimated person: x 1.00 m, y -0.50 m' in panel.event_location.text()
+
+
+@pytest.mark.parametrize('action, display', [('ack', 'ACK'), ('false_alarm', 'FALSE ALARM')])
+def test_selected_older_alert_is_handled_without_changing_latest(panel, store, action, display):
+    run = fill(store, 2)
+    panel.on_log_status(msg(dict(run=run)))
+    panel.on_alert(msg(alert(event=2, track='P2')))
+    panel.reload_table()
+    panel.table.selectRow(1)
+    assert 'Selected event: #1' in panel.action_target_label.text()
+    button = panel.ack_btn if action == 'ack' else panel.fa_btn
+    button.click()
+    sent = json.loads(panel.published[0].data)
+    assert sent == dict(event=1, run=run, action=action, operator='alice')
+    assert panel.current['event'] == 2 and panel.current['status'] == 'new'
+    assert not button.isEnabled()
+
+    store.add_action(run, sent['event'], sent['action'], sent['operator'])
+    panel.reload_table()
+    assert panel.table.item(1, 3).text() == display
+    assert panel.table.item(0, 3).text() == 'NEW'
+    panel.table.clearSelection()
+    assert 'Latest alert: #2' in panel.action_target_label.text()
+    assert button.isEnabled()
+
+
 def test_reload_table_alert_without_a_position_says_no_position(panel, store):
     # Arrange
     panel.log = dict(run=fill(store, 1, position=False))
@@ -403,6 +483,7 @@ def test_reload_table_alert_without_a_position_says_no_position(panel, store):
     panel.reload_table()
     # Assert
     assert panel.table.item(0, 2).text() == 'no position'
+    assert 'Estimated person: unknown' in panel.event_location.text()
 
 
 def test_reload_table_shows_the_status_after_an_operator_action(panel, store):

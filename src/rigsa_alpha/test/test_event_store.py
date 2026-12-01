@@ -161,8 +161,11 @@ def test_missing_robot_pose_is_explicit(store):
 def test_panel_query_handles_missing_position(store):
     run = store.start_run('sim')
     store.add_alert(run, alert(1, x=None, y=None))
-    [(_id, _run, no, track, _t, dist, bearing, status)] = store.recent_alerts(run_id=run)
+    [(_id, _run, no, _track, _t, dist, bearing, status, rx, ry, yaw, x, y)] = (
+        store.recent_alerts(run_id=run))
     assert (no, dist, bearing, status) == (1, None, None, 'new')
+    assert (rx, ry, yaw) == pytest.approx((0.0, 0.5, 0.1))
+    assert (x, y) == (None, None)
 
 
 def test_normalize_alert():

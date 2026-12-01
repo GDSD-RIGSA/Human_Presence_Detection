@@ -258,7 +258,7 @@ class EventStore:
 
     def recent_alerts(self, run_id=None, limit=12):
         sql = ('SELECT id, run_id, event_no, track_id, detected_at, distance_m, bearing_deg, '
-               'status FROM alerts')
+               'status, robot_x, robot_y, robot_yaw, x_m, y_m FROM alerts')
         args = ()
         if run_id is not None:
             sql += ' WHERE run_id = %s'
@@ -329,6 +329,8 @@ class BufferedWriter:
 
     def submit_action(self, d):
         try:
+            if d.get('run', self.run_id) != self.run_id:
+                raise ValueError('action targets a different run')
             item = ('action', dict(event=int(d['event']), action=str(d['action']),
                                    operator=d.get('operator')))
             if item[1]['action'] not in ACTIONS:
