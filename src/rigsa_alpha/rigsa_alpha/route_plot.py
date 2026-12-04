@@ -1,4 +1,4 @@
-"""Top-down waypoint view in the simulation's local map frame."""
+"""Top-down waypoint or live odometry view."""
 import math
 
 from python_qt_binding.QtCore import QLineF, QPointF, QRectF, Qt
@@ -25,6 +25,8 @@ class RoutePlot(QWidget):
         self.robot = None
         self.events = ()
         self.selected_event = None
+        self.live = False
+        self.returns = ()
         self.free_drive = False
         self.follow = True
         self.center = (0.0, 0.0)
@@ -72,13 +74,13 @@ class RoutePlot(QWidget):
         self.update()
 
     def wheelEvent(self, event):  # noqa: N802 - Qt override
-        if not self.free_drive:
+        if not (self.free_drive or self.live):
             return super().wheelEvent(event)
         self.zoom = max(0.75, min(8.0, self.zoom * 1.2 ** (event.angleDelta().y() / 120)))
         self.update()
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
-        if self.free_drive and event.button() == Qt.LeftButton:
+        if (self.free_drive or self.live) and event.button() == Qt.LeftButton:
             self.setFocus()
             self.drag = event.pos()
         else:
@@ -91,8 +93,10 @@ class RoutePlot(QWidget):
                 self.drag = event.pos()
                 self.follow = False
                 x, y = self.center
-                self.center = (max(-ARENA_X, min(ARENA_X, x - delta.x() / self.scale)),
-                               max(-ARENA_Y, min(ARENA_Y, y + delta.y() / self.scale)))
+                x, y = x - delta.x() / self.scale, y + delta.y() / self.scale
+                self.center = ((x, y) if self.live else
+                               (max(-ARENA_X, min(ARENA_X, x)),
+                                max(-ARENA_Y, min(ARENA_Y, y))))
                 self.update()
         else:
             super().mouseMoveEvent(event)
@@ -106,7 +110,7 @@ class RoutePlot(QWidget):
         try:
             p.setRenderHint(QPainter.Antialiasing)
             p.fillRect(self.rect(), QColor('#111d2a'))
-            if self.plan:
+            if self.plan or self.live:
                 self.draw_map(p)
             else:
                 p.setPen(QColor('#c1d3e4'))
@@ -115,7 +119,7 @@ class RoutePlot(QWidget):
             p.end()
 
     def draw_map(self, p):
-        if self.free_drive:
+        if self.free_drive or self.live:
             if self.follow and self.robot is not None:
                 self.center = self.robot[:2]
             scale = min((self.width() - 56) / (2 * ARENA_X),
@@ -138,7 +142,7 @@ class RoutePlot(QWidget):
         def point(x, y):
             return QPointF(x0 + (x - xmin) * scale, y0 - (y - ymin) * scale)
 
-        tick = 5 if self.free_drive and scale < 35 else 1
+        tick = 5 if (self.free_drive or self.live) and scale < 35 else 1
         for x in range(math.ceil(xmin / tick) * tick, math.floor(xmax) + 1, tick):
             p.setPen(QColor('#35495e'))
             p.drawLine(QLineF(point(x, ymin), point(x, ymax)))
@@ -149,17 +153,24 @@ class RoutePlot(QWidget):
             p.drawLine(QLineF(point(xmin, y), point(xmax, y)))
             p.setPen(QColor('#a6b7c8'))
             p.drawText(point(xmin, y) + QPointF(-20, 5), str(y))
-        p.drawText(QRectF(0, 1, self.width(), 24), Qt.AlignCenter, 'Local map · metres · ↑ North')
+        p.drawText(QRectF(0, 1, self.width(), 24), Qt.AlignCenter,
+                   'B2 odometry · metres' if self.live else 'Local map · metres · ↑ North')
         if self.free_drive:
             p.setPen(QPen(QColor(PLAN_COLOR), 2))
             p.drawRect(QRectF(point(-ARENA_X, ARENA_Y), point(ARENA_X, -ARENA_Y)))
-        p.setPen(QPen(QColor(PLAN_COLOR), 7, Qt.DashLine))
-        p.drawPolyline(QPolygonF([point(*xy) for xy in self.plan]))
+        if self.plan:
+            p.setPen(QPen(QColor(PLAN_COLOR), 7, Qt.DashLine))
+            p.drawPolyline(QPolygonF([point(*xy) for xy in self.plan]))
         if len(self.observed) > 1:
             p.setPen(QPen(QColor(PATH_COLOR), 3))
             p.drawPolyline(QPolygonF([point(*xy) for xy in self.observed]))
-        p.setPen(QColor('#c1d3e4'))
-        p.drawText(point(*self.plan[0]) + QPointF(10, 16), 'Start')
+        if self.plan:
+            p.setPen(QColor('#c1d3e4'))
+            p.drawText(point(*self.plan[0]) + QPointF(10, 16), 'Start')
+        if self.live:
+            p.setPen(QPen(QColor('#ffc76b'), 4, Qt.SolidLine, Qt.RoundCap))
+            for x, y in self.returns:
+                p.drawPoint(point(x, y))
         for index, xy in enumerate(self.scans, 1):
             center = point(*xy)
             p.setBrush(Qt.NoBrush)
