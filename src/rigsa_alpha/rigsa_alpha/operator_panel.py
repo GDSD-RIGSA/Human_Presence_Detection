@@ -3,6 +3,7 @@ import math
 import signal
 import sys
 import time
+from collections import deque
 from datetime import datetime
 
 import rclpy
@@ -20,7 +21,7 @@ from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from rigsa_alpha.common import RADAR_FRAME, quat_to_yaw, read_cloud
+from rigsa_alpha.common import RADAR_FRAME, quat_to_yaw, read_cloud, transform_matrix
 from rigsa_alpha.event_store import DEFAULT_DSN, DEFAULT_SQLITE, EventStore
 from rigsa_alpha.radar_plot import STALE_S, RadarPlot, radar_xy
 from rigsa_alpha.route_plot import RoutePlot
@@ -44,14 +45,23 @@ SCAN_PHASE_TEXT = {
     'stopping_scan': 'Stopping scan — robot held stationary',
     'finished': 'Route complete',
 }
+LIVE_MAX_AGE_NS = 500_000_000
+PARK_SETTLE_NS = 1_000_000_000
+LIVE_SCAN_NS = 6_000_000_000
+
+
+def _outside_park(pose, anchor):
+    return (math.dist(pose[:2], anchor[:2]) > 0.05
+            or abs(math.remainder(pose[2] - anchor[2], math.tau)) > math.radians(5))
 
 
 class OperatorPanel(QWidget):
-    def __init__(self, node, store, operator):
+    def __init__(self, node, store, operator, *, real_b2=False):
         super().__init__()
         self.node = node
         self.store = store
         self.operator = operator
+        self.real_b2 = real_b2
         self.current = None
         self.last_status = 0.0
         self.status = {}
@@ -64,23 +74,31 @@ class OperatorPanel(QWidget):
         node.create_subscription(String, '/alerts', self.on_alert, 10)
         node.create_subscription(String, '/operator/status', self.on_status, 10)
         self.radar_msgs, self.radar_hz, self.radar_t = 0, 0.0, time.monotonic()
-        node.create_subscription(PointCloud2, '/radar/points', self.on_radar,
-                                 qos_profile_sensor_data)
+        node.create_subscription(PointCloud2, '/radar/live_points' if real_b2 else '/radar/points',
+                                 self.on_radar, qos_profile_sensor_data)
         node.create_subscription(String, '/tracks', self.on_tracks, 10)
         node.create_subscription(String, '/event_log/status', self.on_log_status, 10)
         node.create_subscription(String, '/alerts/ack', self.on_ack, 10)
         self.route_epoch = None
         self.scan_path = None
-        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        node.create_subscription(Path, '/sim/route/plan', self.on_route_plan, latched)
-        node.create_subscription(Path, '/sim/route/origin', self.on_free_drive_origin, latched)
-        self.drive_pub = node.create_publisher(TwistStamped, '/sim/route/drive', 10)
-        self.was_driving = False
-        self.last_drive = 0.0
-        node.create_subscription(Path, '/sim/route/scans', self.on_route_scans, latched)
-        self.scan_request_pub = node.create_publisher(TimeMsg, '/sim/route/request_scan', 10)
-        self.parked_scan_pub = node.create_publisher(TimeMsg, '/sim/route/request_parked_scan', 10)
-        self.stop_scan_pub = node.create_publisher(TimeMsg, '/sim/route/stop_parked_scan', 10)
+        if real_b2:
+            self.scan_cloud_pub = node.create_publisher(PointCloud2, '/radar/points', 10)
+            self.live_clouds = deque(maxlen=32)
+            self.live_cloud_ns = self.live_pose_ns = 0
+            self.park_anchor = self.capture_anchor = None
+            self.park_since = self.capture_start = self.capture_end = 0
+        else:
+            latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            node.create_subscription(Path, '/sim/route/plan', self.on_route_plan, latched)
+            node.create_subscription(Path, '/sim/route/origin', self.on_free_drive_origin, latched)
+            self.drive_pub = node.create_publisher(TwistStamped, '/sim/route/drive', 10)
+            self.was_driving = False
+            self.last_drive = 0.0
+            node.create_subscription(Path, '/sim/route/scans', self.on_route_scans, latched)
+            self.scan_request_pub = node.create_publisher(TimeMsg, '/sim/route/request_scan', 10)
+            self.parked_scan_pub = node.create_publisher(
+                TimeMsg, '/sim/route/request_parked_scan', 10)
+            self.stop_scan_pub = node.create_publisher(TimeMsg, '/sim/route/stop_parked_scan', 10)
 
         self.setWindowTitle('RIGSA Operator – Radar & Alerts')
         self.resize(1100, 700)
@@ -93,6 +111,9 @@ class OperatorPanel(QWidget):
         radar_page = QWidget()
         self.views.addTab(radar_page, 'Radar')
         self.route_plot = RoutePlot()
+        self.route_plot.live = real_b2
+        if real_b2:
+            self.route_plot.observed = deque(maxlen=4000)
         scope = QVBoxLayout(radar_page)
         title = QLabel('Radar view · live track positions')
         title.setFont(QFont('Sans', 14, QFont.Bold))
@@ -100,6 +121,7 @@ class OperatorPanel(QWidget):
         self.radar_plot = RadarPlot()
         scope.addWidget(self.radar_plot, 1)
         self.raw_returns = QCheckBox('Show raw radar returns')
+        self.raw_returns.setChecked(real_b2)
         self.raw_returns.toggled.connect(self.on_raw_toggle)
         scope.addWidget(self.raw_returns)
         legend = QLabel('Gold ring: current alert · Blue: new · Green: acknowledged · '
@@ -109,40 +131,47 @@ class OperatorPanel(QWidget):
         self.route_page = QWidget()
         route_layout = QVBoxLayout(self.route_page)
         route_layout.addWidget(self.route_plot, 1)
-        route_legend = QLabel('Dashed: planned · Cyan: observed · Gold circle: scan stop\n'
-                              'White arrow: B2 now · Gold arrow: B2 at selected alert · '
-                              'Pink: estimated person')
+        route_legend = QLabel(
+            'Cyan: odometry trail · White arrow: B2 · Gold: time-aligned radar returns'
+            if real_b2 else
+            'Dashed: planned · Cyan: observed · Gold circle: scan stop\n'
+            'White arrow: B2 now · Gold arrow: B2 at selected alert · Pink: estimated person')
         route_legend.setWordWrap(True)
         self.drive_tools = QWidget()
         drive_bar = QHBoxLayout(self.drive_tools)
         drive_bar.setContentsMargins(0, 0, 0, 0)
-        overview = QPushButton('Arena overview')
+        overview = QPushButton('Odometry origin' if real_b2 else 'Arena overview')
         overview.clicked.connect(self.route_plot.overview)
         follow = QPushButton('Follow B2')
         follow.clicked.connect(self.route_plot.recenter)
-        controls = QLabel('Click map, hold WASD or arrows to drive · Scroll to zoom · Drag to pan')
+        controls = QLabel(
+            ('Move with the B2 remote only' if real_b2
+             else 'Click map, hold WASD or arrows to drive') + ' · Scroll to zoom · Drag to pan')
         controls.setWordWrap(True)
         drive_bar.addWidget(overview)
         drive_bar.addWidget(follow)
         drive_bar.addWidget(controls, 1)
-        self.drive_tools.hide()
+        self.drive_tools.setVisible(real_b2)
         route_layout.addWidget(self.drive_tools)
         route_layout.addWidget(route_legend)
         scan_controls = QHBoxLayout()
-        self.scan_button = QPushButton('Scan once')
+        self.scan_button = QPushButton('Scan once (6 s)' if real_b2 else 'Scan once')
         self.parked_button = QPushButton('Scan while parked')
         self.scan_button.setEnabled(False)
-        self.scan_button.hide()
         self.scan_button.clicked.connect(self.request_scan)
-        self.parked_button.hide()
         self.parked_button.clicked.connect(self.toggle_parked_scan)
         self.scan_status = QLabel()
         self.scan_status.setWordWrap(True)
-        self.scan_status.hide()
+        if not real_b2:
+            for widget in (self.scan_button, self.parked_button, self.scan_status):
+                widget.hide()
         scan_controls.addWidget(self.scan_button)
         scan_controls.addWidget(self.parked_button)
         scan_controls.addWidget(self.scan_status, 1)
         route_layout.addLayout(scan_controls)
+        if real_b2:
+            self.views.addTab(self.route_page, 'Live B2')
+            self.views.setCurrentWidget(self.route_page)
         lay = QVBoxLayout()
         root.addLayout(lay, 2)
         lay.setSpacing(14)
@@ -231,6 +260,9 @@ class OperatorPanel(QWidget):
         self.refresh_scan_control(self.last_status)
 
     def refresh_scan_control(self, now):
+        if self.real_b2:
+            self.refresh_live_controls(self.node.get_clock().now().nanoseconds)
+            return
         phase = self.status.get('manual_scan_phase')
         show = phase in SCAN_PHASE_TEXT
         self.scan_button.setVisible(show)
@@ -245,9 +277,19 @@ class OperatorPanel(QWidget):
                                      'Robot status stale — scan unavailable')
 
     def request_scan(self):
+        if self.real_b2:
+            self.start_capture(parked=False)
+            return
         self.send_scan_action('ready', self.scan_request_pub)
 
     def toggle_parked_scan(self):
+        if self.real_b2:
+            if self.capture_start:
+                self.capture_start = 0
+                self.refresh_live_controls(self.node.get_clock().now().nanoseconds)
+            else:
+                self.start_capture(parked=True)
+            return
         if self.status.get('manual_scan_phase') == 'parked_scan':
             self.send_scan_action('parked_scan', self.stop_scan_pub)
         else:
@@ -344,6 +386,8 @@ class OperatorPanel(QWidget):
     def on_radar(self, msg):
         self.radar_msgs += 1
         self.last_radar = time.monotonic()
+        if self.real_b2 and msg.header.frame_id == RADAR_FRAME:
+            self.live_clouds.append((Time.from_msg(msg.header.stamp), msg))
         if self.raw_returns.isChecked():
             self.radar_plot.returns = (
                 read_cloud(msg)[:, :2] if msg.header.frame_id == RADAR_FRAME else ())
@@ -352,6 +396,101 @@ class OperatorPanel(QWidget):
         if not checked:
             self.radar_plot.returns = ()
             self.radar_plot.update()
+
+    @staticmethod
+    def _live_fresh(stamp, now):
+        return stamp > 0 and -LIVE_MAX_AGE_NS <= now - stamp <= LIVE_MAX_AGE_NS
+
+    def start_capture(self, parked):
+        now = self.node.get_clock().now().nanoseconds
+        if (self.capture_start or not self._live_ready(now)
+                or (parked and not self._is_parked())):
+            return
+        self.capture_start = now
+        self.capture_end = 0 if parked else now + LIVE_SCAN_NS
+        self.capture_anchor = self.route_plot.robot if parked else None
+        self.refresh_live_controls(now)
+
+    def _live_ready(self, now):
+        return (self._live_fresh(self.live_pose_ns, now)
+                and self._live_fresh(self.live_cloud_ns, now))
+
+    def _is_parked(self):
+        return (self.park_anchor is not None
+                and self.live_pose_ns - self.park_since >= PARK_SETTLE_NS)
+
+    def _check_capture(self, now):
+        if self.capture_start and (
+                not self._live_ready(now)
+                or (self.capture_end and now >= self.capture_end)
+                or (self.capture_anchor is not None
+                    and (not self._is_parked()
+                         or _outside_park(self.route_plot.robot, self.capture_anchor)))):
+            self.capture_start = 0
+
+    def refresh_live_controls(self, now):
+        ready = self._live_ready(now)
+        active = bool(self.capture_start)
+        self.scan_button.setEnabled(ready and not active)
+        self.parked_button.setEnabled(active or (ready and self._is_parked()))
+        self.parked_button.setText('Stop scan' if active else 'Scan while parked')
+        if not self._live_fresh(self.live_pose_ns, now):
+            status = 'Waiting for fresh B2 odometry'
+        elif not ready:
+            status = 'Waiting for time-aligned radar'
+        elif active:
+            status = ('Capturing while parked' if self.capture_anchor is not None
+                      else 'Capturing radar · up to 6 s')
+        else:
+            status = ('Preview only' if self._is_parked()
+                      else 'Preview only · stop with the remote to enable parked scan')
+        self.scan_status.setText(status)
+
+    def refresh_live_view(self):
+        now = self.node.get_clock().now().nanoseconds
+        plot = self.route_plot
+        try:
+            tf = self.tf_buffer.lookup_transform('map', 'base_link', Time())
+        except TransformException:
+            stamp = 0
+        else:
+            stamp = Time.from_msg(tf.header.stamp).nanoseconds
+        if not self._live_fresh(stamp, now):
+            self.live_pose_ns = 0
+            self.park_anchor = plot.robot = None
+        elif stamp != self.live_pose_ns:
+            p = tf.transform.translation
+            pose = p.x, p.y, quat_to_yaw(tf.transform.rotation)
+            if (self.park_anchor is None or not 0 < stamp - self.live_pose_ns <= LIVE_MAX_AGE_NS
+                    or _outside_park(pose, self.park_anchor)):
+                self.park_anchor, self.park_since = pose, stamp
+            self.live_pose_ns = stamp
+            plot.robot = pose
+            if not plot.observed or math.dist(pose[:2], plot.observed[-1]) >= 0.05:
+                plot.observed.append(pose[:2])
+        self._check_capture(now)
+        while self.live_clouds:
+            t, msg = self.live_clouds[0]
+            if t.nanoseconds <= self.live_cloud_ns or not self._live_fresh(t.nanoseconds, now):
+                self.live_clouds.popleft()
+                continue
+            if t.nanoseconds > self.live_pose_ns:
+                break
+            self.live_clouds.popleft()
+            try:
+                tf = self.tf_buffer.lookup_transform('map', RADAR_FRAME, t)
+            except TransformException:
+                continue
+            if self.capture_start and t.nanoseconds >= self.capture_start:
+                self.scan_cloud_pub.publish(msg)
+            self.live_cloud_ns = t.nanoseconds
+            xyz = read_cloud(msg)
+            transform = transform_matrix(tf.transform)
+            plot.returns = xyz @ transform[:2, :3].T + transform[:2, 3]
+        if not self._live_ready(now):
+            plot.returns = ()
+        plot.update()
+        self.refresh_live_controls(now)
 
     def on_tracks(self, msg):
         try:
@@ -565,7 +704,11 @@ class OperatorPanel(QWidget):
             self.radar_hz = self.radar_msgs / (now - self.radar_t)
             self.radar_msgs, self.radar_t = 0, now
         radar = '&nbsp;&nbsp; Radar %.0f Hz' % self.radar_hz
-        if now - self.last_status < 3.0 and self.status.get('robot') != 'no data':
+        if self.real_b2:
+            pose = self._live_fresh(self.live_pose_ns, self.node.get_clock().now().nanoseconds)
+            self.footer.setText(f'B2 odometry: {"live" if pose else "unavailable"} · '
+                                f'Radar {self.radar_hz:.0f} Hz')
+        elif now - self.last_status < 3.0 and self.status.get('robot') != 'no data':
             self.footer.setText('<span style="color:#2e7d32">●</span> Robot: %s %s'
                                 % (self.status['robot'], radar))
         elif self.radar_hz > 0:
@@ -590,11 +733,15 @@ class OperatorPanel(QWidget):
     def spin(self):
         rclpy.spin_once(self.node, timeout_sec=0)
         now = time.monotonic()
-        self.drive_tick(now)
+        if not self.real_b2:
+            self.drive_tick(now)
         if now - getattr(self, 'last_plot', 0.0) >= 0.1:
             self.last_plot = now
             self.refresh_plot(now)
-            self.refresh_route_pose()
+            if self.real_b2:
+                self.refresh_live_view()
+            else:
+                self.refresh_route_pose()
         if now - getattr(self, 'last_reload', 0.0) > 0.5:
             self.last_reload = now
             self.refresh_footer()
@@ -607,11 +754,12 @@ def main():
     node.declare_parameter('db_dsn', DEFAULT_DSN)
     node.declare_parameter('sqlite_path', DEFAULT_SQLITE)
     node.declare_parameter('operator', 'operator')
+    node.declare_parameter('real_b2', False)
     p = node.get_parameter
     store = EventStore(p('db_dsn').value, p('sqlite_path').value, fallback=True, create=False)
     app = QApplication(sys.argv)
     signal.signal(signal.SIGINT, lambda *_: app.quit())
-    panel = OperatorPanel(node, store, p('operator').value)
+    panel = OperatorPanel(node, store, p('operator').value, real_b2=p('real_b2').value)
     listener = TransformListener(panel.tf_buffer, node)
     panel.show()
     timer = QTimer()
