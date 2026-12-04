@@ -179,7 +179,7 @@ Run the pipe from a fresh terminal on `pc4`. Source the native Unitree setup
 only in the tap subshell:
 
 ```bash
-read -rp 'Path to the site's Unitree ROS 2 setup script on pc4: ' UNITREE_SETUP
+read -rp 'Path to the native Unitree ROS 2 setup script on pc4: ' UNITREE_SETUP
 read -rp 'Confirmed SportModeState topic: ' STATE_TOPIC
 read -rp 'Humble operator IPv4: ' PEER_IP
 set -o pipefail
