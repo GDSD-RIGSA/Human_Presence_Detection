@@ -10,7 +10,7 @@ ROS 2 Humble, Ubuntu 22.04. The repo root is a colcon workspace.
 - `bags/` – recorded radar bags used by tests and the bag demo
 - `scripts/` – demo launchers, bag recording, Docker test runner
 - `docs/` – radar message format, startup check, real B2 setup
-- `mount V1/`, `initial case model/`, `3d print for mount and case/` – CAD and STL files for the radar mount and case
+- `hardware/` – radar mount requirements, CAD and STL files for the radar mount and case
 
 ## Setup
 
