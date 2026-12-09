@@ -126,7 +126,8 @@ ARENA_PEOPLE = ((6.0, 1.0, 0.0), (12.0, -6.0, 0.0), (-8.0, 9.0, 0.0),
 ARENA_WALLS = ((-ARENA_X, -ARENA_Y, ARENA_X, -ARENA_Y),
                (ARENA_X, -ARENA_Y, ARENA_X, ARENA_Y),
                (ARENA_X, ARENA_Y, -ARENA_X, ARENA_Y),
-               (-ARENA_X, ARENA_Y, -ARENA_X, -ARENA_Y))
+               (-ARENA_X, ARENA_Y, -ARENA_X, -ARENA_Y),
+               (7.0, -3.0, 7.0, -0.5))
 DRIVE_TIMEOUT_NS = 250_000_000
 
 

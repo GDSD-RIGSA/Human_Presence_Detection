@@ -23,6 +23,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from rigsa_alpha.common import RADAR_FRAME, quat_to_yaw, read_cloud, transform_matrix
 from rigsa_alpha.event_store import DEFAULT_DSN, DEFAULT_SQLITE, EventStore
+from rigsa_alpha.obstacle_grid import ObstacleGrid
 from rigsa_alpha.radar_plot import STALE_S, RadarPlot, radar_xy
 from rigsa_alpha.route_plot import RoutePlot
 
@@ -81,6 +82,8 @@ class OperatorPanel(QWidget):
         node.create_subscription(String, '/alerts/ack', self.on_ack, 10)
         self.route_epoch = None
         self.scan_path = None
+        self.obstacle_grid = ObstacleGrid()
+        self.preview_clouds = deque(maxlen=32)
         if real_b2:
             self.scan_cloud_pub = node.create_publisher(PointCloud2, '/radar/points', 10)
             self.live_clouds = deque(maxlen=32)
@@ -154,6 +157,10 @@ class OperatorPanel(QWidget):
         self.drive_tools.setVisible(real_b2)
         route_layout.addWidget(self.drive_tools)
         route_layout.addWidget(route_legend)
+        self.obstacle_status = QLabel()
+        self.obstacle_status.setWordWrap(True)
+        self.obstacle_status.setVisible(real_b2)
+        route_layout.addWidget(self.obstacle_status)
         scan_controls = QHBoxLayout()
         self.scan_button = QPushButton('Scan once (6 s)' if real_b2 else 'Scan once')
         self.parked_button = QPushButton('Scan while parked')
@@ -318,6 +325,10 @@ class OperatorPanel(QWidget):
         plot = self.route_plot
         plot.plan = self.path_points(msg)
         plot.free_drive = free_drive
+        self.obstacle_status.setVisible(free_drive)
+        self.obstacle_grid.clear()
+        self.preview_clouds.clear()
+        plot.obstacles = plot.returns = ()
         self.drive_tools.setVisible(free_drive)
         plot.observed.clear()
         plot.robot = None
@@ -388,6 +399,8 @@ class OperatorPanel(QWidget):
         self.last_radar = time.monotonic()
         if self.real_b2 and msg.header.frame_id == RADAR_FRAME:
             self.live_clouds.append((Time.from_msg(msg.header.stamp), msg))
+        elif self.route_plot.free_drive and msg.header.frame_id == RADAR_FRAME:
+            self.preview_clouds.append((Time.from_msg(msg.header.stamp), msg))
         if self.raw_returns.isChecked():
             self.radar_plot.returns = (
                 read_cloud(msg)[:, :2] if msg.header.frame_id == RADAR_FRAME else ())
@@ -396,6 +409,38 @@ class OperatorPanel(QWidget):
         if not checked:
             self.radar_plot.returns = ()
             self.radar_plot.update()
+
+    def map_cloud(self, msg, tf, stamp):
+        transform = transform_matrix(tf.transform)
+        xyz = read_cloud(msg) @ transform[:3, :3].T + transform[:3, 3]
+        self.obstacle_grid.add(xyz, stamp)
+        self.route_plot.returns = xyz[:, :2]
+
+    def refresh_sim_preview(self, now):
+        while self.preview_clouds:
+            stamp, msg = self.preview_clouds[0]
+            if not self._live_fresh(stamp.nanoseconds, now):
+                self.preview_clouds.popleft()
+                continue
+            try:
+                tf = self.tf_buffer.lookup_transform('map', RADAR_FRAME, stamp)
+            except TransformException:
+                break
+            self.preview_clouds.popleft()
+            self.map_cloud(msg, tf, stamp.nanoseconds)
+        if not self._live_fresh(self.obstacle_grid.last_stamp, now):
+            self.route_plot.returns = ()
+
+    def refresh_obstacles(self, now):
+        grid = self.obstacle_grid
+        fresh = self._live_fresh(grid.last_stamp, now)
+        self.route_plot.obstacles = grid.occupied(now)
+        count = len(self.route_plot.obstacles)
+        status = 'live' if fresh else 'waiting for fresh radar and pose'
+        detection = '' if self.real_b2 else ' · Automatic person detection'
+        self.obstacle_status.setText(f'Obstacle map: {status} · {count} orange cells · '
+                                     f'Unmarked space is unknown{detection}')
+        self.route_plot.update()
 
     @staticmethod
     def _live_fresh(stamp, now):
@@ -484,9 +529,7 @@ class OperatorPanel(QWidget):
             if self.capture_start and t.nanoseconds >= self.capture_start:
                 self.scan_cloud_pub.publish(msg)
             self.live_cloud_ns = t.nanoseconds
-            xyz = read_cloud(msg)
-            transform = transform_matrix(tf.transform)
-            plot.returns = xyz @ transform[:2, :3].T + transform[:2, 3]
+            self.map_cloud(msg, tf, t.nanoseconds)
         if not self._live_ready(now):
             plot.returns = ()
         plot.update()
@@ -742,6 +785,11 @@ class OperatorPanel(QWidget):
                 self.refresh_live_view()
             else:
                 self.refresh_route_pose()
+            if self.real_b2 or self.route_plot.free_drive:
+                stamp = self.node.get_clock().now().nanoseconds
+                if not self.real_b2:
+                    self.refresh_sim_preview(stamp)
+                self.refresh_obstacles(stamp)
         if now - getattr(self, 'last_reload', 0.0) > 0.5:
             self.last_reload = now
             self.refresh_footer()

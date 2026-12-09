@@ -185,16 +185,16 @@ class RadarSim(Node):
             self.world.set_people(people, vel)
             self.set_robot(T_base)
             self.world.forward()
-            if scanning:
+            if scanning or self.free_drive:
                 points = self.world.radar_scan(origin, rot, sensor_vel)
         # stamped with the time of the robot pose used for the scan, so the detector places the
         # points with exactly that pose (with `now` it would interpolate TF to a slightly
         # different one, which matters when turning)
-        if scanning:
+        if scanning or self.free_drive:
             self.points_pub.publish(make_cloud(points, pose_stamp))
-            if self.waypoint_demo or self.free_drive:
-                self.record_scan_stop(pose_stamp)
-        self.publish_truth(people, origin, rot, now, scanning=scanning)
+        if scanning and (self.waypoint_demo or self.free_drive):
+            self.record_scan_stop(pose_stamp)
+        self.publish_truth(people, origin, rot, now, scanning=scanning or self.free_drive)
         self.draw()
 
     def record_scan_stop(self, stamp):

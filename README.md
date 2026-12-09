@@ -85,10 +85,10 @@ ros2 launch rigsa_alpha alpha.launch.py robot:=scripted radar:=sim \
 In the 40 m × 32 m **Arena map**, click the map and hold **W/S** to drive
 forward/back or **A/D** to turn (arrow keys also work). Release to stop.
 Wheel zooms, drag pans, **Arena overview** fits the arena, and **Follow B2**
-recenters it. Choose any stop, wait for **Stopped and ready to scan**, then
-use **Scan once** or **Scan while parked** / **Stop scan**. Drive input is
-inhibited while scanning. The cyan trail comes from TF; scan markers and
-saved alert pins stay in map coordinates. There is no predefined route.
+recenters it. People detection runs while driving and while parked, without
+pressing Scan. **Scan once** and **Scan while parked** are optional: they
+hold the simulated robot and record a scan stop. **Stop scan** releases a
+parked scan. The cyan trail, scan stops, and saved alerts use map coordinates.
 This keyboard-controlled arena is simulation-only.
 
 ## Operator panel from a radar recording
@@ -231,6 +231,21 @@ same point. `map` is local Unitree odometry, not surveyed position.
 Scan controls neither stop the radar hardware nor command robot movement.
 To shut down, press **Ctrl+C** on `pc4` and confirm the radar stopped onsite.
 Stop the pose pipe and laptop processes separately.
+
+## Dashboard obstacle map
+
+In the MuJoCo free-drive arena (`free_drive:=true radar_gui:=true panel:=true`),
+open **Arena map**. A short wall ahead and to the right gives the radar a
+stationary target. Gold dots are current radar returns; orange squares mark
+40 cm cells hit in at least three distinct frames within two seconds. Cells
+fade from the map after six seconds without reconfirmation.
+
+The map uses the radar pose at each cloud timestamp and updates while
+driving. The people detector masks known arena walls; the obstacle layer
+still shows returned wall points and does not use the wall layout.
+**Live B2** uses its existing continuous radar preview for the same display.
+Unmarked space is unknown; the layer does not classify walls, warn about
+collisions, or control motion.
 
 # Software Implementation Tasks
 Tasks per Sprint - Current Progress
