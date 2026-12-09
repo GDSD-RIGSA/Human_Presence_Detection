@@ -5,6 +5,7 @@ from python_qt_binding.QtCore import QLineF, QPointF, QRectF, Qt
 from python_qt_binding.QtGui import QColor, QPainter, QPen, QPolygonF
 from python_qt_binding.QtWidgets import QWidget
 
+from rigsa_alpha.obstacle_grid import CELL_M
 from rigsa_alpha.scenario import ARENA_X, ARENA_Y
 
 PLAN_COLOR = '#8192ab'
@@ -27,6 +28,7 @@ class RoutePlot(QWidget):
         self.selected_event = None
         self.live = False
         self.returns = ()
+        self.obstacles = ()
         self.free_drive = False
         self.follow = True
         self.center = (0.0, 0.0)
@@ -158,6 +160,12 @@ class RoutePlot(QWidget):
         if self.free_drive:
             p.setPen(QPen(QColor(PLAN_COLOR), 2))
             p.drawRect(QRectF(point(-ARENA_X, ARENA_Y), point(ARENA_X, -ARENA_Y)))
+        for ix, iy in self.obstacles:
+            x, y = ix * CELL_M, iy * CELL_M
+            if xmin - CELL_M <= x <= xmax and ymin - CELL_M <= y <= ymax:
+                size = CELL_M * scale
+                q = point(x, y + CELL_M)
+                p.fillRect(QRectF(q.x(), q.y(), size, size), QColor('#dc7026'))
         if self.plan:
             p.setPen(QPen(QColor(PLAN_COLOR), 7, Qt.DashLine))
             p.drawPolyline(QPolygonF([point(*xy) for xy in self.plan]))
@@ -167,7 +175,7 @@ class RoutePlot(QWidget):
         if self.plan:
             p.setPen(QColor('#c1d3e4'))
             p.drawText(point(*self.plan[0]) + QPointF(10, 16), 'Start')
-        if self.live:
+        if len(self.returns):
             p.setPen(QPen(QColor('#ffc76b'), 4, Qt.SolidLine, Qt.RoundCap))
             for x, y in self.returns:
                 p.drawPoint(point(x, y))

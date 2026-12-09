@@ -9,6 +9,7 @@ Publishes (all latched):
 import math
 import os
 
+import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Point
@@ -23,7 +24,7 @@ from rigsa_alpha.common import (
     DEFAULT_RADAR_MOUNT, RADAR_FRAME, load_map, make_tf, spin)
 from rigsa_alpha.floor import ROOMS
 from rigsa_alpha.mujoco_world import RADAR_BOX_SIZE, RADAR_HALF_AZ, RADAR_RANGE
-from rigsa_alpha.scenario import ARENA_X, ARENA_Y
+from rigsa_alpha.scenario import ARENA_WALLS, ARENA_X, ARENA_Y
 
 
 class SiteNode(Node):
@@ -73,7 +74,7 @@ class SiteNode(Node):
         self.map_pub.publish(m)
 
     def publish_room(self, res=0.05):
-        """All-free grid covering the radar's field of view: nothing is masked as a wall."""
+        """Publish the arena geometry, or an all-free grid for room and waypoint runs."""
         if self.free_drive:
             x_min, y_min, x_max = -ARENA_X, -ARENA_Y, ARENA_X
         else:
@@ -86,7 +87,18 @@ class SiteNode(Node):
         m.info.width, m.info.height = w, h
         m.info.origin.position.x, m.info.origin.position.y = x_min, y_min
         m.info.origin.orientation.w = 1.0
-        m.data = [0] * (w * h)
+        if self.free_drive:
+            x = x_min + (np.arange(w) + .5) * res
+            y = y_min + (np.arange(h) + .5) * res
+            cells = np.zeros((h, w), dtype=np.int8)
+            # Arena segments are axis-aligned; MuJoCo wall boxes extend 5 cm on each side.
+            for x1, y1, x2, y2 in ARENA_WALLS:
+                cols = (min(x1, x2) - .05 <= x) & (x <= max(x1, x2) + .05)
+                rows = (min(y1, y2) - .05 <= y) & (y <= max(y1, y2) + .05)
+                cells[np.ix_(rows, cols)] = 100
+            m.data = cells.ravel().tolist()
+        else:
+            m.data = [0] * (w * h)
         self.map_pub.publish(m)
 
     def marker(self, ns, mid, mtype, frame='map'):

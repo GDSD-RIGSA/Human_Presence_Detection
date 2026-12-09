@@ -41,7 +41,7 @@ from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch_ros.actions import Node
 
 from rigsa_alpha.common import rpy_quat
-from rigsa_alpha.scenario import SENTRY_POST, TOP_RADAR_XYZ
+from rigsa_alpha.scenario import SENTRY_POST, SIM_PERSON_SNR_DB, TOP_RADAR_XYZ
 
 try:
     from rigsa_alpha.event_store import DEFAULT_DSN
@@ -155,6 +155,7 @@ def setup(context):
     actions += [
         Node(package='rigsa_alpha', executable='detector', output='screen',
              parameters=([ROOM_TRACKING] if radar in ('real', 'bag') else [])
+             + ([{'snr_db': SIM_PERSON_SNR_DB}] if free_drive and radar == 'sim' else [])
              + ([os.path.expanduser(a['detector_params'])] if a['detector_params'] else [])
              + [{'room': room, 'wall_mask': a['wall_mask'] == 'true' or (
                  a['wall_mask'] == 'auto' and radar in ('sim', 'none'))}]),
