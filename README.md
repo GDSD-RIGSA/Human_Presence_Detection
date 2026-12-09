@@ -9,7 +9,8 @@ ROS 2 Humble, Ubuntu 22.04. The repo root is a colcon workspace.
 - `src/b2_radar` – B2 bridge, bag playback, live pose relay for the real robot
 - `bags/` – recorded radar bags used by tests and the bag demo
 - `scripts/` – demo launchers, bag recording, Docker test runner
-- `docs/` – radar message format, startup check, real B2 setup, moving-radar simulation
+- `docs/` – radar message format, startup check, real B2 setup, moving-radar simulation,
+  radar pose replay
 - `hardware/` – radar mount requirements, CAD and STL files for the radar mount and case
 
 ## Setup
@@ -64,5 +65,7 @@ see [docs/moving_radar.md](docs/moving_radar.md) for detection and the obstacle 
 
 Real radar on the laptop (AWR1443 on USB): `./scripts/run_room_radar.sh`.
 The other `scripts/run_*.sh` files start the same demos with preset options.
+To compare radar bags recorded at measured poses, see
+[docs/radar_pose_replay.md](docs/radar_pose_replay.md).
 
 Real B2: see [docs/real_b2.md](docs/real_b2.md).
