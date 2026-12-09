@@ -93,6 +93,9 @@ and turn using the remote. A stationary radar target should stay near the
 same point. `map` is local Unitree odometry, not surveyed position.
 
 - **Preview:** `/radar/live_points` streams continuously.
+- **Obstacle map:** orange cells mark repeated radar returns placed with the
+  pose at each frame. Unmarked space is unknown; see
+  [moving_radar.md](moving_radar.md#obstacle-map).
 - **Scan once:** forwards timestamp-aligned clouds to `/radar/points` for up
   to six seconds. **Stop scan** cancels capture.
 - **Scan while parked:** available after one second within 5 cm and 5° of the

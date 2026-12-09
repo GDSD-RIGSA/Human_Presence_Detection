@@ -9,7 +9,7 @@ ROS 2 Humble, Ubuntu 22.04. The repo root is a colcon workspace.
 - `src/b2_radar` – B2 bridge, bag playback, live pose relay for the real robot
 - `bags/` – recorded radar bags used by tests and the bag demo
 - `scripts/` – demo launchers, bag recording, Docker test runner
-- `docs/` – radar message format, startup check, real B2 setup
+- `docs/` – radar message format, startup check, real B2 setup, moving-radar simulation
 - `hardware/` – radar mount requirements, CAD and STL files for the radar mount and case
 
 ## Setup
@@ -59,7 +59,8 @@ ros2 launch rigsa_alpha alpha.launch.py robot:=scripted radar:=sim \
 ```
 
 Use `free_drive:=true` instead of `waypoint_demo:=true` to drive the B2 with W/A/S/D,
-and add `radar_gui:=true` to open the MuJoCo viewer.
+and add `radar_gui:=true` to open the MuJoCo viewer. People are detected while driving;
+see [docs/moving_radar.md](docs/moving_radar.md) for detection and the obstacle map.
 
 Real radar on the laptop (AWR1443 on USB): `./scripts/run_room_radar.sh`.
 The other `scripts/run_*.sh` files start the same demos with preset options.
