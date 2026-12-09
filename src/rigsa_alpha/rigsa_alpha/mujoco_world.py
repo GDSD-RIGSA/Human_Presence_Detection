@@ -103,8 +103,9 @@ def people_bodies(n):
     </body>'''.format(i=i) for i in range(n))
 
 
-def build_mjcf(walls, furniture, n_people, b2_xml=None, radar_mount=None):
-    world = '\n    '.join(building_geoms(walls, furniture)) + people_bodies(n_people)
+def build_mjcf(walls, furniture, n_people, b2_xml=None, radar_mount=None, *, extra_geoms=()):
+    world = '\n    '.join([*building_geoms(walls, furniture), *extra_geoms])
+    world += people_bodies(n_people)
     extras = ('<visual><global offwidth="1280" offheight="720"/>'
               '<headlight ambient="0.45 0.45 0.45"/></visual>\n'
               '  <asset><texture name="rigsa_grid" type="2d" builtin="checker" width="512" '
@@ -147,10 +148,11 @@ def multi_ray(m, d, origin, vecs, geomgroup, geomid, dist, n, cutoff):
 class World:
     """Holds the MuJoCo model; people and the B2 copy are moved from outside, then radar scans."""
 
-    def __init__(self, walls, furniture, n_people, b2_xml=None, seed=None, radar_mount=None):
+    def __init__(self, walls, furniture, n_people, b2_xml=None, seed=None, radar_mount=None, *,
+                 extra_geoms=()):
         self.full_b2 = bool(b2_xml and os.path.exists(b2_xml))
         self.model = mujoco.MjModel.from_xml_string(
-            build_mjcf(walls, furniture, n_people, b2_xml, radar_mount))
+            build_mjcf(walls, furniture, n_people, b2_xml, radar_mount, extra_geoms=extra_geoms))
         self.data = mujoco.MjData(self.model)
         self.rng = np.random.default_rng(seed)
         m = self.model
@@ -209,12 +211,13 @@ class World:
     def forward(self):
         mujoco.mj_forward(self.model, self.data)
 
-    def radar_scan(self, origin, rot, sensor_vel):
+    def radar_scan(self, origin, rot, sensor_vel, *, with_ids=False):
         """
         One radar frame from a radar at `origin` with rotation matrix `rot` (radar -> map).
 
         The radar moves at `sensor_vel` (map frame). Returns (N, 5): x, y, z, snr_db, radial
         velocity in the radar frame.
+        With with_ids=True, also return MuJoCo geom IDs for scoring (-1 for ghosts).
         """
         m, d, rng = self.model, self.data, self.rng
         az = self.ray_az + rng.uniform(-0.5, 0.5, self.ray_az.size) * math.radians(AZ_STEP)
@@ -251,6 +254,9 @@ class World:
             ghosts = np.stack([gr * np.cos(ga), gr * np.sin(ga), rng.normal(0, 0.3, n_ghost),
                                rng.uniform(5, 9, n_ghost), rng.normal(0, 0.5, n_ghost)], axis=1)
             pts = np.vstack([pts, ghosts])
+        if with_ids:
+            ids = np.concatenate((geomid[idx], np.full(n_ghost, -1, dtype=geomid.dtype)))
+            return pts.astype(np.float32), ids
         return pts.astype(np.float32)
 
     def line_of_sight(self, origin, target):

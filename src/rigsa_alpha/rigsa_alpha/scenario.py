@@ -129,6 +129,8 @@ ARENA_WALLS = ((-ARENA_X, -ARENA_Y, ARENA_X, -ARENA_Y),
                (-ARENA_X, ARENA_Y, -ARENA_X, -ARENA_Y),
                (7.0, -3.0, 7.0, -0.5))
 DRIVE_TIMEOUT_NS = 250_000_000
+# MuJoCo radar intensity model only; not calibrated for the TI hardware.
+SIM_PERSON_SNR_DB = 13.0
 
 
 class ScanSession:
