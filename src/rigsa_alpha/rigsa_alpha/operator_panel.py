@@ -26,6 +26,7 @@ from rigsa_alpha.event_store import DEFAULT_DSN, DEFAULT_SQLITE, EventStore
 from rigsa_alpha.obstacle_grid import ObstacleGrid
 from rigsa_alpha.radar_plot import STALE_S, RadarPlot, radar_xy
 from rigsa_alpha.route_plot import RoutePlot
+from rigsa_alpha.track_paths import TrackPaths
 
 STYLE = {
     'new': ('#c62828', 'Person detected'),
@@ -57,12 +58,14 @@ def _outside_park(pose, anchor):
 
 
 class OperatorPanel(QWidget):
-    def __init__(self, node, store, operator, *, real_b2=False):
+    def __init__(self, node, store, operator, *, real_b2=False, continuous=False):
         super().__init__()
         self.node = node
         self.store = store
         self.operator = operator
         self.real_b2 = real_b2
+        # real B2: the detector reads every live cloud itself, so the scan buttons have no use
+        self.continuous = real_b2 and continuous
         self.current = None
         self.last_status = 0.0
         self.status = {}
@@ -70,6 +73,7 @@ class OperatorPanel(QWidget):
         self.log = {}
         self.tf_buffer = Buffer()
         self.track_sample = None
+        self.track_paths = TrackPaths()
         self.last_radar = self.last_tracks = None
         self.ack_pub = node.create_publisher(String, '/alerts/ack', 10)
         node.create_subscription(String, '/alerts', self.on_alert, 10)
@@ -135,10 +139,12 @@ class OperatorPanel(QWidget):
         route_layout = QVBoxLayout(self.route_page)
         route_layout.addWidget(self.route_plot, 1)
         route_legend = QLabel(
-            'Cyan: odometry trail · White arrow: B2 · Gold: time-aligned radar returns'
+            'Cyan: odometry trail · White arrow: B2 · Gold: time-aligned radar returns\n'
+            'Coloured dot and line: live person and the path walked · Pink: saved alert'
             if real_b2 else
             'Dashed: planned · Cyan: observed · Gold circle: scan stop\n'
-            'White arrow: B2 now · Gold arrow: B2 at selected alert · Pink: estimated person')
+            'White arrow: B2 now · Gold arrow: B2 at selected alert · Pink: estimated person\n'
+            'Coloured dot and line: live person and the path walked')
         route_legend.setWordWrap(True)
         self.drive_tools = QWidget()
         drive_bar = QHBoxLayout(self.drive_tools)
@@ -172,6 +178,9 @@ class OperatorPanel(QWidget):
         if not real_b2:
             for widget in (self.scan_button, self.parked_button, self.scan_status):
                 widget.hide()
+        elif self.continuous:
+            self.scan_button.hide()
+            self.parked_button.hide()
         scan_controls.addWidget(self.scan_button)
         scan_controls.addWidget(self.parked_button)
         scan_controls.addWidget(self.scan_status, 1)
@@ -476,13 +485,16 @@ class OperatorPanel(QWidget):
     def refresh_live_controls(self, now):
         ready = self._live_ready(now)
         active = bool(self.capture_start)
-        self.scan_button.setEnabled(ready and not active)
-        self.parked_button.setEnabled(active or (ready and self._is_parked()))
+        self.scan_button.setEnabled(ready and not active and not self.continuous)
+        self.parked_button.setEnabled(not self.continuous
+                                      and (active or (ready and self._is_parked())))
         self.parked_button.setText('Stop scan' if active else 'Scan while parked')
         if not self._live_fresh(self.live_pose_ns, now):
             status = 'Waiting for fresh B2 odometry'
         elif not ready:
             status = 'Waiting for time-aligned radar'
+        elif self.continuous:
+            status = 'Detection runs on every live radar cloud, also while the B2 moves'
         elif active:
             status = ('Capturing while parked' if self.capture_anchor is not None
                       else 'Capturing radar · up to 6 s')
@@ -539,12 +551,14 @@ class OperatorPanel(QWidget):
         try:
             data = json.loads(msg.data)
             stamp = Time(nanoseconds=round(data['stamp'] * 1e9))
-            tracks = tuple((float(t['x']), float(t['y']), t['track'], t['event'], t['state'])
-                           for t in data['tracks'])
+            rows = tuple((float(t['x']), float(t['y']), t['track'], t['event'], t['state'],
+                          None if t.get('distance') is None else float(t['distance']))
+                         for t in data['tracks'])
         except (KeyError, TypeError, ValueError, OverflowError):
             return
-        self.track_sample = stamp, tracks
+        self.track_sample = stamp, tuple(row[:5] for row in rows)
         self.last_tracks = time.monotonic()
+        self.track_paths.update(rows, self.last_tracks)
 
     def refresh_plot(self, now):
         plot = self.radar_plot
@@ -784,6 +798,10 @@ class OperatorPanel(QWidget):
         if now - getattr(self, 'last_plot', 0.0) >= 0.1:
             self.last_plot = now
             self.refresh_plot(now)
+            tracks = self.track_paths.snapshot(now, STALE_S)
+            if tracks or self.route_plot.tracks:
+                self.route_plot.tracks = tracks
+                self.route_plot.update()
             if self.real_b2:
                 self.refresh_live_view()
             else:
@@ -806,11 +824,13 @@ def main():
     node.declare_parameter('sqlite_path', DEFAULT_SQLITE)
     node.declare_parameter('operator', 'operator')
     node.declare_parameter('real_b2', False)
+    node.declare_parameter('continuous_detection', False)
     p = node.get_parameter
     store = EventStore(p('db_dsn').value, p('sqlite_path').value, fallback=True, create=False)
     app = QApplication(sys.argv)
     signal.signal(signal.SIGINT, lambda *_: app.quit())
-    panel = OperatorPanel(node, store, p('operator').value, real_b2=p('real_b2').value)
+    panel = OperatorPanel(node, store, p('operator').value, real_b2=p('real_b2').value,
+                          continuous=p('continuous_detection').value)
     listener = TransformListener(panel.tf_buffer, node)
     panel.show()
     timer = QTimer()

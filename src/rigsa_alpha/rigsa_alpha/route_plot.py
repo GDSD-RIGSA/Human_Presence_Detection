@@ -7,6 +7,7 @@ from python_qt_binding.QtWidgets import QWidget
 
 from rigsa_alpha.obstacle_grid import CELL_M
 from rigsa_alpha.scenario import ARENA_X, ARENA_Y
+from rigsa_alpha.track_paths import FADE_S
 
 PLAN_COLOR = '#8192ab'
 PATH_COLOR = '#66dbed'
@@ -15,6 +16,14 @@ PERSON_COLOR = '#f4a1d7'
 OBSTACLE_FILL = QColor(220, 112, 38, 90)    # translucent so returns and pins show through
 OBSTACLE_EDGE = QColor(220, 112, 38, 200)
 LABEL_BG = QColor(17, 29, 42, 215)
+# One colour per person (by alert number) for live tracks and their paths; none of them is the
+# orange of obstacles, the gold of radar returns, the cyan odometry trail or the pink alert pins.
+TRACK_COLORS = ('#5aa9ff', '#5fd37f', '#b48cff', '#c6e85a', '#ff6b6b')
+FALSE_ALARM_COLOR = '#8a96a3'
+TRACK_STATE_TEXT = {'new': '', 'ack': ' · ACK', 'false_alarm': ' · FALSE ALARM'}
+# Label ranks: 0 always drawn; higher ranks are placed in order and skipped where they would
+# overlap a label already placed.
+KEEP, TRACK, OTHER = 0, 1, 2
 DRIVE_KEYS = {Qt.Key_W, Qt.Key_A, Qt.Key_S, Qt.Key_D,
               Qt.Key_Up, Qt.Key_Left, Qt.Key_Down, Qt.Key_Right}
 
@@ -32,6 +41,7 @@ class RoutePlot(QWidget):
         self.live = False
         self.returns = ()
         self.obstacles = ()
+        self.tracks = ()   # (track id, event, state, distance, path, age) from TrackPaths
         self.free_drive = False
         self.follow = True
         self.center = (0.0, 0.0)
@@ -173,7 +183,7 @@ class RoutePlot(QWidget):
             p.setPen(QPen(OBSTACLE_EDGE, 1))
             p.setBrush(OBSTACLE_FILL)
             p.drawPath(cells.simplified())
-        labels = []      # (text, baseline anchor, colour, keep); drawn last, on top
+        labels = []      # (text, baseline anchor, colour, rank); drawn last, on top
         if self.plan:
             p.setPen(QPen(QColor(PLAN_COLOR), 7, Qt.DashLine))
             p.drawPolyline(QPolygonF([point(*xy) for xy in self.plan]))
@@ -181,7 +191,7 @@ class RoutePlot(QWidget):
             p.setPen(QPen(QColor(PATH_COLOR), 3))
             p.drawPolyline(QPolygonF([point(*xy) for xy in self.observed]))
         if self.plan:
-            labels.append(('Start', point(*self.plan[0]) + QPointF(10, 16), '#c1d3e4', True))
+            labels.append(('Start', point(*self.plan[0]) + QPointF(10, 16), '#c1d3e4', KEEP))
         if len(self.returns):
             p.setPen(QPen(QColor('#ffc76b'), 4, Qt.SolidLine, Qt.RoundCap))
             for x, y in self.returns:
@@ -191,11 +201,12 @@ class RoutePlot(QWidget):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(SCAN_COLOR), 2))
             p.drawEllipse(center, 8, 8)
-            labels.append((f'Scan {index}', center + QPointF(12, -10), SCAN_COLOR, True))
+            labels.append((f'Scan {index}', center + QPointF(12, -10), SCAN_COLOR, KEEP))
 
         if self.robot is not None:
             x, y, yaw = self.robot
             self.draw_heading(p, point(x, y), yaw, '#e5f1fc')
+        self.draw_tracks(p, point, labels)
         # Selected alert last so its pin sits on top of nearby ones.
         for row_id, event, rx, ry, yaw, px, py in sorted(
                 self.events, key=lambda row: row[0] == self.selected_event):
@@ -208,21 +219,44 @@ class RoutePlot(QWidget):
                 radius = 7 if selected else 4
                 p.drawEllipse(center, radius, radius)
                 labels.append((f'Person #{event}' if selected else f'#{event}',
-                               center + QPointF(10, -7), color, selected))
+                               center + QPointF(10, -7), color, KEEP if selected else OTHER))
             if selected and None not in (rx, ry, yaw):
                 center = point(rx, ry)
                 self.draw_heading(p, center, yaw, SCAN_COLOR)
-                labels.append((f'B2 at #{event}', center + QPointF(12, 20), SCAN_COLOR, True))
+                labels.append((f'B2 at #{event}', center + QPointF(12, 20), SCAN_COLOR, KEEP))
         self.draw_labels(p, labels)
+
+    def draw_tracks(self, p, point, labels):
+        """Live people as dots with the path each has walked; a lost one's path fades out."""
+        for track, event, state, distance, path, age in self.tracks:
+            if not path:
+                continue
+            color = QColor(FALSE_ALARM_COLOR if state == 'false_alarm'
+                           else TRACK_COLORS[(event - 1) % len(TRACK_COLORS)])
+            if age:
+                color.setAlphaF(max(0.15, 0.6 * (1 - age / FADE_S)))
+            if len(path) > 1:
+                p.setPen(QPen(color, 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(Qt.NoBrush)
+                p.drawPolyline(QPolygonF([point(*xy) for xy in path]))
+            if age:
+                continue
+            head = point(*path[-1])
+            p.setPen(QPen(QColor('#111d2a'), 1.5))
+            p.setBrush(color)
+            p.drawEllipse(head, 6, 6)
+            text = track if distance is None else f'{track} · {distance:.1f} m'
+            labels.append((text + TRACK_STATE_TEXT.get(state, ''), head + QPointF(9, 16),
+                           color.name(), TRACK))
 
     @staticmethod
     def draw_labels(p, labels):
         """Draw text on dark chips; skip an optional label that would overlap a placed one."""
         metrics = p.fontMetrics()
         placed = []
-        for text, anchor, color, keep in sorted(labels, key=lambda label: not label[3]):
+        for text, anchor, color, rank in sorted(labels, key=lambda label: label[3]):
             rect = label_rect(metrics, text, anchor)
-            if not keep and any(rect.intersects(other) for other in placed):
+            if rank != KEEP and any(rect.intersects(other) for other in placed):
                 continue
             placed.append(rect)
             p.setPen(Qt.NoPen)

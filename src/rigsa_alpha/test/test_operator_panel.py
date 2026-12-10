@@ -585,11 +585,11 @@ def test_style_has_a_colour_and_title_for_every_alert_state():
         'new', 'ack', 'false_alarm'}
 
 
-def test_map_labels_keep_the_selected_alert_and_skip_overlapping_others(qapp):
-    # Arrange: '#1' sits right where the selected 'Person #2' label goes; '#3' is far away
+def test_map_labels_keep_the_selected_alert_then_live_people_and_skip_overlapping_others(qapp):
+    # Arrange: '#1' sits on the selected 'Person #2' label; old alert '#3' sits on live person P3
     from python_qt_binding.QtCore import QPointF
     from python_qt_binding.QtGui import QImage, QPainter
-    from rigsa_alpha.route_plot import RoutePlot
+    from rigsa_alpha.route_plot import KEEP, OTHER, TRACK, RoutePlot
     image = QImage(300, 300, QImage.Format_ARGB32)
     painter = QPainter(image)
     drawn = []
@@ -597,13 +597,15 @@ def test_map_labels_keep_the_selected_alert_and_skip_overlapping_others(qapp):
         fontMetrics=painter.fontMetrics, setPen=painter.setPen, setBrush=painter.setBrush,
         drawRoundedRect=painter.drawRoundedRect,
         drawText=lambda anchor, text: drawn.append(text))
-    labels = [('#1', QPointF(52, 100), '#b68ca9', False),
-              ('Person #2', QPointF(50, 98), '#f4a1d7', True),
-              ('#3', QPointF(200, 250), '#b68ca9', False)]
+    labels = [('#1', QPointF(52, 100), '#b68ca9', OTHER),
+              ('#3', QPointF(202, 152), '#b68ca9', OTHER),
+              ('Person #2', QPointF(50, 98), '#f4a1d7', KEEP),
+              ('P3 · 2.0 m', QPointF(200, 150), '#5aa9ff', TRACK),
+              ('#4', QPointF(60, 260), '#b68ca9', OTHER)]
     # Act
     try:
         RoutePlot.draw_labels(recorder, labels)
     finally:
         painter.end()
     # Assert
-    assert drawn == ['Person #2', '#3']
+    assert drawn == ['Person #2', 'P3 · 2.0 m', '#4']
