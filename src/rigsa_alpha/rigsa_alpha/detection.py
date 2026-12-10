@@ -56,6 +56,9 @@ I_COL, V_COL = 3, 4
 # nearby. Used for the real radar and recorded bags.
 REAL_RADAR_TRACKING = {'gate': 2.0, 'lost_after': 4.0, 'reacquire_s': 15.0, 'reacquire_m': 3.0,
                        'eps': 0.6}
+# static_doppler for the real B2 (radar without clutter removal): m/s, just under one Doppler bin
+# of radar_cfg/profile_test.cfg (0.25 m/s)
+REAL_B2_STATIC_DOPPLER = 0.2
 
 
 class BackgroundMask:

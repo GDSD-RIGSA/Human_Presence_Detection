@@ -159,35 +159,20 @@ class DetectorNode(Node):
         newest = Time.from_msg(self.pending[-1].header.stamp)
         return (newest - stamp).nanoseconds * 1e-9 >= MAX_WAIT
 
-    def sensor_velocity(self, frame, stamp):
-        """Radar velocity (vx, vy) in the map frame at stamp, from TF; None while unknown."""
-        t1 = Time.from_msg(stamp)
-        t0 = t1 - Duration(seconds=VEL_DT)
-        try:
-            a = self.tf_buffer.lookup_transform('map', frame, t0).transform.translation
-            b = self.tf_buffer.lookup_transform('map', frame, t1).transform.translation
-        except TransformException:
-            return None
-        return np.array([b.x - a.x, b.y - a.y]) / VEL_DT
-
     def process(self, msg):
         tf_radar = self.lookup(msg.header.frame_id, msg.header.stamp)
         tf_robot = self.lookup('base_link', msg.header.stamp)
         if tf_radar is None or tf_robot is None:
             return
-        T = transform_matrix(tf_radar.transform)
-        # radar's up axis far from vertical: the B2 has fallen
-        if T[2, 2] < math.cos(math.radians(MAX_TILT_DEG)):
+        pts, T = cloud_in_map(msg, tf_radar.transform)
+        if pts is None:
             self.get_logger().warn('Radar tilted more than %d deg (has the B2 fallen?); '
                                    'ignoring its points' % MAX_TILT_DEG,
                                    throttle_duration_sec=5.0)
             return
-        # x, y, z, intensity, velocity (radial velocity does not change with the frame)
-        pts = read_cloud_full(msg)
-        if len(pts):
-            pts[:, :3] = pts[:, :3] @ T[:3, :3].T + T[:3, 3]
         t = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
-        sensor_vel = (self.sensor_velocity(msg.header.frame_id, msg.header.stamp)
+        sensor_vel = (radar_velocity(self.tf_buffer, msg.header.frame_id,
+                                     Time.from_msg(msg.header.stamp))
                       if self.tuning['static_doppler'] > 0 else None)
         new = self.detector.update(pts, t, sensor_xy=T[:2, 3], sensor_vel=sensor_vel)
 
@@ -204,10 +189,7 @@ class DetectorNode(Node):
         self.fg_pub.publish(make_cloud(cloud, msg.header.stamp, frame='map'))
 
     def relative(self, tr, robot):
-        dx, dy = tr.pos[0] - robot[0], tr.pos[1] - robot[1]
-        bearing = math.degrees(math.atan2(dy, dx) - robot[2])
-        bearing = (bearing + 180.0) % 360.0 - 180.0
-        return math.hypot(dx, dy), bearing
+        return relative_to(tr.pos, robot)
 
     def raise_alert(self, tr, robot, stamp):
         dist, bearing = self.relative(tr, robot)
@@ -303,6 +285,39 @@ class DetectorNode(Node):
                 arr.markers += [ring, alert]
             k += 10
         return arr
+
+
+def cloud_in_map(msg, transform):
+    """
+    Points of a radar cloud in the map frame, (N, 5) with intensity and velocity, and the 4x4
+    radar pose. Points are None when the radar's up axis is far from vertical (fallen B2).
+    """
+    T = transform_matrix(transform)
+    if T[2, 2] < math.cos(math.radians(MAX_TILT_DEG)):
+        return None, T
+    pts = read_cloud_full(msg)   # radial velocity does not change with the frame
+    if len(pts):
+        pts[:, :3] = pts[:, :3] @ T[:3, :3].T + T[:3, 3]
+    return pts, T
+
+
+def radar_velocity(buffer, frame, when):
+    """Radar velocity (vx, vy) in the map frame at when (rclpy Time), from TF; None if unknown."""
+    try:
+        a = buffer.lookup_transform('map', frame, when - Duration(seconds=VEL_DT))
+        b = buffer.lookup_transform('map', frame, when)
+    except TransformException:
+        return None
+    a, b = a.transform.translation, b.transform.translation
+    return np.array([b.x - a.x, b.y - a.y]) / VEL_DT
+
+
+def relative_to(pos, robot):
+    """Distance and bearing (deg, left positive) of a map position from robot (x, y, yaw)."""
+    dx, dy = pos[0] - robot[0], pos[1] - robot[1]
+    bearing = math.degrees(math.atan2(dy, dx) - robot[2])
+    bearing = (bearing + 180.0) % 360.0 - 180.0
+    return math.hypot(dx, dy), bearing
 
 
 def main():

@@ -164,18 +164,19 @@ def test_on_ack_before_the_map_arrives_is_ignored():
     assert node.states == []
 
 
-def test_sensor_velocity_comes_from_the_radar_pose_change_and_is_none_without_history():
+def test_radar_velocity_comes_from_the_radar_pose_change_and_is_none_without_history():
     # Arrange: radar_link moved 0.1 m along +x and 0.04 m along +y in the last 0.2 s
     from rclpy.time import Time as RosTime
     from rigsa_alpha.common import make_tf
+    from rigsa_alpha.detector_node import radar_velocity
     from tf2_ros import Buffer
-    node = SimpleNamespace(tf_buffer=Buffer())
+    buffer = Buffer()
     for sec, x, y in ((10.0, 1.0, 2.0), (10.2, 1.1, 2.04)):
-        node.tf_buffer.set_transform(
+        buffer.set_transform(
             make_tf(RosTime(seconds=sec).to_msg(), 'map', 'radar_link', (x, y, 0.8)), 'test')
     # Act
-    v = DetectorNode.sensor_velocity(node, 'radar_link', RosTime(seconds=10.2).to_msg())
-    early = DetectorNode.sensor_velocity(node, 'radar_link', RosTime(seconds=10.1).to_msg())
+    v = radar_velocity(buffer, 'radar_link', RosTime(seconds=10.2))
+    early = radar_velocity(buffer, 'radar_link', RosTime(seconds=10.1))
     # Assert: none before 0.2 s of history; then the pose change over 0.2 s
     assert early is None
     assert v == pytest.approx([0.5, 0.2])

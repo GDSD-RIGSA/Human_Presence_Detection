@@ -27,7 +27,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch_ros.actions import Node
 
-from rigsa_alpha.detection import REAL_RADAR_TRACKING
+from rigsa_alpha.detection import REAL_B2_STATIC_DOPPLER, REAL_RADAR_TRACKING
 from rigsa_alpha.event_store import DEFAULT_DSN
 
 
@@ -60,7 +60,7 @@ def generate_launch_description():
         DeclareLaunchArgument('continuous', default_value='true',
                               description='detector reads every live cloud (true) or only '
                                           'panel scans (false)'),
-        DeclareLaunchArgument('static_doppler', default_value='0.2',
+        DeclareLaunchArgument('static_doppler', default_value=str(REAL_B2_STATIC_DOPPLER),
                               description='m/s: drop points slower than this after removing '
                                           "the B2's own motion (static clutter); 0 = off"),
         DeclareLaunchArgument('panel', default_value='true'),

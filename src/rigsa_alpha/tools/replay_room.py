@@ -19,10 +19,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
 from rigsa_alpha.common import read_cloud_full   # noqa: E402
-from rigsa_alpha.detection import BackgroundMask, Detector   # noqa: E402
-
-ROOM_TRACKING = {'gate': 2.0, 'lost_after': 4.0, 'reacquire_s': 15.0, 'reacquire_m': 3.0,
-                 'eps': 0.6}
+from rigsa_alpha.detection import REAL_RADAR_TRACKING, BackgroundMask, Detector   # noqa: E402
 
 
 def room_mask(res=0.05):
@@ -94,7 +91,7 @@ def main():
     ap.add_argument('--params', help='yaml with detector overrides (on top of the room tuning)')
     ap.add_argument('--points', action='store_true')
     a = ap.parse_args()
-    params = dict(ROOM_TRACKING)
+    params = dict(REAL_RADAR_TRACKING)
     if a.params:
         params.update(load_params(a.params))
     for bag in a.bags:

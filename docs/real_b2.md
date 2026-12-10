@@ -92,6 +92,31 @@ place for 30 s (`static_hold_s`), as with clutter removal on. The sign of the
 TI radial velocity (positive moving away) was checked on the room recordings.
 `static_doppler:=0.0` turns the filter off.
 
+### Replay walking recordings
+
+Record every field run on the operator side, then replay it offline through
+the same detector and field tuning as `real_b2.launch.py`, with the
+recording's own TF:
+
+```bash
+ros2 bag record -o ~/rigsa_bags/walk_$(date +%Y%m%d_%H%M) \
+  /radar/live_points /tf /tf_static /tracks /alerts
+python3 src/rigsa_alpha/tools/replay_walk.py ~/rigsa_bags/walk_* --expect 1 --svg walk.svg
+python3 src/rigsa_alpha/tools/replay_walk.py ~/rigsa_bags/walk_* --expect 1 \
+  --sweep static_doppler=0,0.15,0.2,0.3 --sweep reacquire_m=1.5,3.0 --csv runs.csv
+```
+
+Each run prints its alerts, confirmed tracks, and *still tracks* (confirmed
+but never moved more than 0.6 m in 3 s or more: likely furniture or walls), and
+marks runs whose alert count differs from `--expect` (people who walked in the
+recording). `--set key=value` overrides any detector parameter; `--sweep`
+tries every combination; `--pose-offset S` looks the pose up S seconds later
+(negative: earlier) to probe radar/pose timing; `--svg` maps the robot path,
+track paths and alerts of the first run. A person walking across the radar's
+view (radial velocity near zero) is dropped by `static_doppler` for a moment
+and held in place; `reacquire_m` decides whether they keep their ID, so tune
+the two together.
+
 ## 1. Set up the field network
 
 Synchronize both clocks. Use wired LAN IPv4 addresses, or Tailscale IPv4
