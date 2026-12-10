@@ -585,14 +585,25 @@ def test_style_has_a_colour_and_title_for_every_alert_state():
         'new', 'ack', 'false_alarm'}
 
 
-def test_obstacle_cells_are_drawn_to_scale_but_capped_when_zoomed_in():
+def test_map_labels_keep_the_selected_alert_and_skip_overlapping_others(qapp):
+    # Arrange: '#1' sits right where the selected 'Person #2' label goes; '#3' is far away
     from python_qt_binding.QtCore import QPointF
-    from rigsa_alpha.obstacle_grid import CELL_M
-    from rigsa_alpha.route_plot import OBSTACLE_MAX_PX, obstacle_rect
-    center = QPointF(50.0, 80.0)
-    far = obstacle_rect(center, scale=10.0)          # zoomed out: 40 cm = 4 px, to scale
-    near = obstacle_rect(center, scale=100.0)        # zoomed in: 40 cm would be 40 px
-    assert far.width() == pytest.approx(CELL_M * 10.0)
-    assert near.width() == near.height() == pytest.approx(OBSTACLE_MAX_PX)
-    for rect in (far, near):
-        assert (rect.center().x(), rect.center().y()) == pytest.approx((50.0, 80.0))
+    from python_qt_binding.QtGui import QImage, QPainter
+    from rigsa_alpha.route_plot import RoutePlot
+    image = QImage(300, 300, QImage.Format_ARGB32)
+    painter = QPainter(image)
+    drawn = []
+    recorder = SimpleNamespace(
+        fontMetrics=painter.fontMetrics, setPen=painter.setPen, setBrush=painter.setBrush,
+        drawRoundedRect=painter.drawRoundedRect,
+        drawText=lambda anchor, text: drawn.append(text))
+    labels = [('#1', QPointF(52, 100), '#b68ca9', False),
+              ('Person #2', QPointF(50, 98), '#f4a1d7', True),
+              ('#3', QPointF(200, 250), '#b68ca9', False)]
+    # Act
+    try:
+        RoutePlot.draw_labels(recorder, labels)
+    finally:
+        painter.end()
+    # Assert
+    assert drawn == ['Person #2', '#3']

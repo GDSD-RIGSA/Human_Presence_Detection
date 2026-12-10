@@ -2,7 +2,7 @@
 import math
 
 from python_qt_binding.QtCore import QLineF, QPointF, QRectF, Qt
-from python_qt_binding.QtGui import QColor, QPainter, QPen, QPolygonF
+from python_qt_binding.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from python_qt_binding.QtWidgets import QWidget
 
 from rigsa_alpha.obstacle_grid import CELL_M
@@ -12,7 +12,9 @@ PLAN_COLOR = '#8192ab'
 PATH_COLOR = '#66dbed'
 SCAN_COLOR = '#ffc76b'
 PERSON_COLOR = '#f4a1d7'
-OBSTACLE_MAX_PX = 8.0      # obstacle cells are drawn to scale, but never bigger than this
+OBSTACLE_FILL = QColor(220, 112, 38, 90)    # translucent so returns and pins show through
+OBSTACLE_EDGE = QColor(220, 112, 38, 200)
+LABEL_BG = QColor(17, 29, 42, 215)
 DRIVE_KEYS = {Qt.Key_W, Qt.Key_A, Qt.Key_S, Qt.Key_D,
               Qt.Key_Up, Qt.Key_Left, Qt.Key_Down, Qt.Key_Right}
 
@@ -161,11 +163,17 @@ class RoutePlot(QWidget):
         if self.free_drive:
             p.setPen(QPen(QColor(PLAN_COLOR), 2))
             p.drawRect(QRectF(point(-ARENA_X, ARENA_Y), point(ARENA_X, -ARENA_Y)))
+        cells = QPainterPath()
         for ix, iy in self.obstacles:
             x, y = ix * CELL_M, iy * CELL_M
             if xmin - CELL_M <= x <= xmax and ymin - CELL_M <= y <= ymax:
-                p.fillRect(obstacle_rect(point(x + CELL_M / 2, y + CELL_M / 2), scale),
-                           QColor('#dc7026'))
+                cells.addRect(QRectF(point(x, y + CELL_M), point(x + CELL_M, y)))
+        if not cells.isEmpty():
+            # Merge adjacent 40 cm cells into one outlined area instead of separate squares.
+            p.setPen(QPen(OBSTACLE_EDGE, 1))
+            p.setBrush(OBSTACLE_FILL)
+            p.drawPath(cells.simplified())
+        labels = []      # (text, baseline anchor, colour, keep); drawn last, on top
         if self.plan:
             p.setPen(QPen(QColor(PLAN_COLOR), 7, Qt.DashLine))
             p.drawPolyline(QPolygonF([point(*xy) for xy in self.plan]))
@@ -173,8 +181,7 @@ class RoutePlot(QWidget):
             p.setPen(QPen(QColor(PATH_COLOR), 3))
             p.drawPolyline(QPolygonF([point(*xy) for xy in self.observed]))
         if self.plan:
-            p.setPen(QColor('#c1d3e4'))
-            p.drawText(point(*self.plan[0]) + QPointF(10, 16), 'Start')
+            labels.append(('Start', point(*self.plan[0]) + QPointF(10, 16), '#c1d3e4', True))
         if len(self.returns):
             p.setPen(QPen(QColor('#ffc76b'), 4, Qt.SolidLine, Qt.RoundCap))
             for x, y in self.returns:
@@ -184,26 +191,45 @@ class RoutePlot(QWidget):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(SCAN_COLOR), 2))
             p.drawEllipse(center, 8, 8)
-            p.drawText(center + QPointF(12, -10), f'Scan {index}')
+            labels.append((f'Scan {index}', center + QPointF(12, -10), SCAN_COLOR, True))
 
         if self.robot is not None:
             x, y, yaw = self.robot
             self.draw_heading(p, point(x, y), yaw, '#e5f1fc')
-        for row_id, event, rx, ry, yaw, px, py in self.events:
+        # Selected alert last so its pin sits on top of nearby ones.
+        for row_id, event, rx, ry, yaw, px, py in sorted(
+                self.events, key=lambda row: row[0] == self.selected_event):
             selected = row_id == self.selected_event
             if px is not None and py is not None:
                 center = point(px, py)
-                color = QColor(PERSON_COLOR if selected else '#b68ca9')
-                p.setPen(color)
-                p.setBrush(color)
+                color = PERSON_COLOR if selected else '#b68ca9'
+                p.setPen(QColor(color))
+                p.setBrush(QColor(color))
                 radius = 7 if selected else 4
                 p.drawEllipse(center, radius, radius)
-                p.drawText(center + QPointF(10, -7),
-                           f'Person #{event}' if selected else f'#{event}')
+                labels.append((f'Person #{event}' if selected else f'#{event}',
+                               center + QPointF(10, -7), color, selected))
             if selected and None not in (rx, ry, yaw):
                 center = point(rx, ry)
                 self.draw_heading(p, center, yaw, SCAN_COLOR)
-                p.drawText(center + QPointF(12, 20), f'B2 at #{event}')
+                labels.append((f'B2 at #{event}', center + QPointF(12, 20), SCAN_COLOR, True))
+        self.draw_labels(p, labels)
+
+    @staticmethod
+    def draw_labels(p, labels):
+        """Draw text on dark chips; skip an optional label that would overlap a placed one."""
+        metrics = p.fontMetrics()
+        placed = []
+        for text, anchor, color, keep in sorted(labels, key=lambda label: not label[3]):
+            rect = label_rect(metrics, text, anchor)
+            if not keep and any(rect.intersects(other) for other in placed):
+                continue
+            placed.append(rect)
+            p.setPen(Qt.NoPen)
+            p.setBrush(LABEL_BG)
+            p.drawRoundedRect(rect, 3, 3)
+            p.setPen(QColor(color))
+            p.drawText(anchor, text)
 
     @staticmethod
     def draw_heading(p, center, yaw, color):
@@ -217,7 +243,6 @@ class RoutePlot(QWidget):
         p.setPen(QColor(color))
 
 
-def obstacle_rect(center, scale):
-    """Square marker for one obstacle cell, centred on the cell, capped at OBSTACLE_MAX_PX."""
-    size = min(CELL_M * scale, OBSTACLE_MAX_PX)
-    return QRectF(center.x() - size / 2, center.y() - size / 2, size, size)
+def label_rect(metrics, text, anchor):
+    """Chip around text drawn with its baseline starting at anchor."""
+    return QRectF(metrics.boundingRect(text)).translated(anchor).adjusted(-3, -2, 3, 2)
