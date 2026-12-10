@@ -491,6 +491,10 @@ class OperatorPanel(QWidget):
         self.parked_button.setText('Stop scan' if active else 'Scan while parked')
         if not self._live_fresh(self.live_pose_ns, now):
             status = 'Waiting for fresh B2 odometry'
+        elif not ready and not self.tf_buffer.can_transform('base_link', RADAR_FRAME, Time()):
+            # without the mount no cloud can be placed, and the detector silently drops them all
+            status = ('No radar mount (base_link → radar_link): restart run_remote_b2.sh with '
+                      'RADAR_MOUNT')
         elif not ready:
             status = 'Waiting for time-aligned radar'
         elif self.continuous:

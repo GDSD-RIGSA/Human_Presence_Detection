@@ -82,6 +82,14 @@ gives them their ID back. Pink pins are saved alerts. Without a wall mask or
 ego-motion Doppler compensation, walls and furniture can be tracked as people
 while the B2 moves; mark those alerts **False alarm**.
 
+`run_pc4_radar.sh` defaults to `CLUTTER_REMOVAL=false`, so walls show on the
+obstacle map. The detector's real-radar tuning comes from room recordings made
+with clutter removal on; with it off, walls are reported even while parked and
+can raise alerts. For a detection run, start the radar with
+`CLUTTER_REMOVAL=true`: parked, only moving things remain (a person who stops
+is held for 30 s); walking, walls still return, because they move relative to
+the radar. The obstacle map then shows little.
+
 ## 1. Set up the field network
 
 Synchronize both clocks. Use wired LAN IPv4 addresses, or Tailscale IPv4
