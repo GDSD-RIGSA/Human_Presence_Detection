@@ -3,8 +3,8 @@
 Uses only radar data, the map and the robot pose (TF). It works the same on simulated points,
 a rosbag recording or the real TI driver (remap its topic to /radar/points).
 
-Subscribes: /radar/points (PointCloud2, any frame with TF to map), /map (OccupancyGrid),
-            /alerts/ack (JSON)
+Subscribes: /radar/points (PointCloud2, any frame with TF to map), /map (OccupancyGrid; not needed
+            with wall_mask:=false), /alerts/ack (JSON)
 Publishes:  /alerts (JSON, one per newly confirmed person), /tracks (JSON, confirmed tracks at
             radar rate), /tracks/markers (MarkerArray for RViz), /radar/foreground (PointCloud2,
             points left after filtering)
@@ -88,7 +88,14 @@ class DetectorNode(Node):
         self.fg_pub = self.create_publisher(PointCloud2, '/radar/foreground', 10)
         self.pending = deque()   # clouds waiting for the robot pose at their timestamp
         self.warned = False
-        self.get_logger().info('Detector waiting for /map and /radar/points')
+        if self.wall_mask:
+            self.get_logger().info('Detector waiting for /map and /radar/points')
+        else:
+            # Nothing to mask, so no map is needed, and without one no point is dropped for
+            # lying outside a map's extent. A /map that arrives later replaces this as before.
+            self.detector = Detector(None, **self.tuning)
+            self.get_logger().info('Detector ready without a map (wall mask off); waiting for '
+                                   'radar clouds')
 
     def on_map(self, msg):
         grid = np.array(msg.data, dtype=np.int8).reshape(msg.info.height, msg.info.width)

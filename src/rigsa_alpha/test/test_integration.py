@@ -28,6 +28,7 @@ from tf2_ros import StaticTransformBroadcaster  # noqa: E402
 
 from b2_radar.bag_radar_node import BagRadar  # noqa: E402
 from rigsa_alpha.common import RADAR_FRAME, RADAR_MOUNT, make_tf  # noqa: E402
+from rigsa_alpha.detection import REAL_RADAR_TRACKING  # noqa: E402
 from rigsa_alpha.detector_node import DetectorNode  # noqa: E402
 from rigsa_alpha.event_logger_node import EventLogger  # noqa: E402
 from rigsa_alpha.event_store import DEFAULT_DSN  # noqa: E402
@@ -49,10 +50,6 @@ RADAR_HEIGHT = 1.0
 RATE = 1.0
 SETTLE_S = 2.0       # after the last frame: let the detector and the logger finish
 REPLAY_TIMEOUT_S = 90
-# Same tracking overrides as alpha.launch.py (robot:=none); the room tuning lives there because the
-# real radar is sparser and jumpier than the simulated one.
-ROOM_TRACKING = {'gate': 2.0, 'lost_after': 4.0, 'reacquire_s': 15.0, 'reacquire_m': 3.0,
-                 'eps': 0.6}
 
 
 def pg_available():
@@ -142,7 +139,7 @@ class Harness(Node):
 def test_one_walking_bag_gives_one_alert_and_one_track_in_postgres(postgres_schema):
     # Arrange: room-mode parameters, all passed as overrides so the real node classes are used
     assert os.path.isdir(BAG), 'bags/ not found; run the test from the repository'
-    params = dict(ROOM_TRACKING)
+    params = dict(REAL_RADAR_TRACKING)
     params.update(load_params(PARAMS_YAML))
     params.update(bag=os.path.abspath(BAG), loop=False, rate=RATE, room=True,
                   db_dsn=postgres_schema, sqlite_fallback=False, source='integration')

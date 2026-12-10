@@ -47,6 +47,11 @@ MAX_SPEED = 2.0             # m/s, cap on a track's velocity estimate
 PREDICT_S = 1.0
 # intensity (dB) and radial velocity (m/s) columns of an (N, 5) point array
 I_COL, V_COL = 3, 4
+# Real radar points are sparser and jumpier than simulated ones (clutter removal, ~15 deg
+# azimuth): keep tracks through longer gaps and give the same ID back to a person who reappears
+# nearby. Used for the real radar and recorded bags.
+REAL_RADAR_TRACKING = {'gate': 2.0, 'lost_after': 4.0, 'reacquire_s': 15.0, 'reacquire_m': 3.0,
+                       'eps': 0.6}
 
 
 class BackgroundMask:
@@ -129,8 +134,9 @@ class Detector:
         """
         Keyword arguments override the tuning above.
 
-        The real radar is sparser than the simulated one. The room-mode options (max_range ...
-        static_radius) are off with their defaults; see the module docstring.
+        mask: BackgroundMask, or None for no background removal and no map bounds (real B2 with
+        no site map). The real radar is sparser than the simulated one. The room-mode options
+        (max_range ... static_radius) are off with their defaults; see the module docstring.
         """
         self.mask = mask
         self.gate, self.lost_after, self.eps = gate, lost_after, eps
@@ -155,7 +161,8 @@ class Detector:
             return pts
         keep = (pts[:, 2] > Z_MIN) & (pts[:, 2] < Z_MAX)
         pts = pts[keep]
-        pts = pts[~self.mask.is_background(pts[:, :2])]
+        if self.mask is not None:
+            pts = pts[~self.mask.is_background(pts[:, :2])]
         if sensor_xy is not None and len(pts) and (self.max_range > 0 or self.snr_db > 0):
             r = np.hypot(pts[:, 0] - sensor_xy[0], pts[:, 1] - sensor_xy[1])
             keep = np.ones(len(pts), dtype=bool)

@@ -56,15 +56,31 @@ The local bridge only sends subscriptions (zenoh access control), and RIGSA's
 bridge only accepts them, so no data goes back towards the robot. If a process
 stops or the window closes, everything stops. Logs: `log/remote_b2_*.log`.
 
-Everything on the operator side uses CycloneDDS on `lo`. Start the panel with
-the environment the launcher prints:
+Everything on the operator side uses CycloneDDS on `lo`. In a second terminal,
+with the environment the launcher prints, start the detector, event log and
+panel together:
 
 ```bash
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
   CYCLONEDDS_URI=file://$HOME/.local/share/rigsa-remote-b2/cyclonedds-lo.xml \
   ROS_DOMAIN_ID=7 ROS_LOCALHOST_ONLY=0
-ros2 run rigsa_alpha operator_panel --ros-args -p real_b2:=true
+ros2 launch rigsa_alpha real_b2.launch.py                    # detect on every live cloud
+ros2 launch rigsa_alpha real_b2.launch.py continuous:=false  # detect only on panel scans
 ```
+
+With `continuous:=true` (default) the detector reads `/radar/live_points`
+itself, also while the B2 walks, and the panel hides its scan buttons. With
+`continuous:=false` it reads `/radar/points`, which the panel fills only
+during **Scan once** or **Scan while parked**. There is no site map: the
+detector runs without a wall mask and without map bounds, so do not publish a
+blank `/map`. Events go to PostgreSQL or, when it is unreachable, to
+`~/.ros/rigsa_b2_live_events.db`, which the panel reads too.
+
+**Live B2** draws each confirmed person as a coloured dot with the path they
+walked; a lost person's path fades out over 5 s, and continues if the detector
+gives them their ID back. Pink pins are saved alerts. Without a wall mask or
+ego-motion Doppler compensation, walls and furniture can be tracked as people
+while the B2 moves; mark those alerts **False alarm**.
 
 ## 1. Set up the field network
 

@@ -44,6 +44,19 @@ def test_walking_person_confirmed_once():
     assert abs(alerts[0].pos[1] - 5.0) < 0.5
 
 
+def test_without_a_mask_a_person_far_from_the_odometry_origin_is_still_detected():
+    # Arrange: real B2 with no site map; the robot walked 30 m, beyond any blank map's extent
+    rng = np.random.default_rng(3)
+    det = Detector(None)
+    alerts = []
+    # Act
+    for k in range(20):
+        alerts += det.update(person_points(rng, 30.0 + 0.08 * k, -12.0), k * 0.1)
+    # Assert
+    assert len(alerts) == 1
+    assert abs(alerts[0].pos[0] - 31.0) < 1.0
+
+
 def test_single_noise_points_raise_no_alert():
     rng = np.random.default_rng(2)
     det = Detector(empty_room())
