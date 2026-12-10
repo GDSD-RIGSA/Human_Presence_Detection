@@ -78,17 +78,19 @@ blank `/map`. Events go to PostgreSQL or, when it is unreachable, to
 
 **Live B2** draws each confirmed person as a coloured dot with the path they
 walked; a lost person's path fades out over 5 s, and continues if the detector
-gives them their ID back. Pink pins are saved alerts. Without a wall mask or
-ego-motion Doppler compensation, walls and furniture can be tracked as people
-while the B2 moves; mark those alerts **False alarm**.
+gives them their ID back. Pink pins are saved alerts.
 
-`run_pc4_radar.sh` defaults to `CLUTTER_REMOVAL=false`, so walls show on the
-obstacle map. The detector's real-radar tuning comes from room recordings made
-with clutter removal on; with it off, walls are reported even while parked and
-can raise alerts. For a detection run, start the radar with
-`CLUTTER_REMOVAL=true`: parked, only moving things remain (a person who stops
-is held for 30 s); walking, walls still return, because they move relative to
-the radar. The obstacle map then shows little.
+`run_pc4_radar.sh` keeps the radar's clutter removal off (`CLUTTER_REMOVAL=false`)
+so walls and furniture show on the obstacle map. The detector's real-radar
+tuning comes from room recordings made with clutter removal on, so it drops
+static returns itself: `static_doppler:=0.2` (default) removes points whose
+radial velocity, after removing the B2's own motion (radar velocity from TF), is
+under 0.2 m/s, just under one Doppler bin of `profile_test.cfg` (0.25 m/s).
+Without it, a chair is confirmed as a person, and a person who stops beside it
+is held on the chair. A person who stands still is dropped too and held in
+place for 30 s (`static_hold_s`), as with clutter removal on. The sign of the
+TI radial velocity (positive moving away) was checked on the room recordings.
+`static_doppler:=0.0` turns the filter off.
 
 ## 1. Set up the field network
 

@@ -23,6 +23,10 @@ Room-mode options for the real radar (all off by default, see params/room_improv
   static_hold_s                     a confirmed person who stops (clutter removal hides them) is
                                     held in place with the same ID for this long, until points
                                     reappear within static_radius
+  static_doppler                    drop points whose radial velocity, corrected for the radar's
+                                    own motion, is below this (m/s): static furniture and walls,
+                                    for a radar running without clutter removal. Needs sensor_vel;
+                                    a frame without it is not filtered
 """
 import math
 from collections import deque
@@ -130,7 +134,7 @@ class Detector:
                  reacquire_m=REACQUIRE_M, eps=EPS, max_range=0.0, snr_db=0.0, snr_db_per_m=0.0,
                  min_points_per_m=0.0, min_points_r0=2.0, doppler_k=0.0, tracker='greedy',
                  kf_accel=1.5, kf_meas=0.3, gate_chi2=9.21, absorb_m=0.0, static_hold_s=0.0,
-                 static_speed=0.6, static_radius=1.5, new_track_min_points=0):
+                 static_speed=0.6, static_radius=1.5, new_track_min_points=0, static_doppler=0.0):
         """
         Keyword arguments override the tuning above.
 
@@ -148,6 +152,7 @@ class Detector:
         self.static_hold_s, self.static_speed, self.static_radius = (
             static_hold_s, static_speed, static_radius)
         self.new_track_min_points = new_track_min_points
+        self.static_doppler = static_doppler
         self.frames = deque(maxlen=ACCUM_FRAMES)
         self.tracks = []
         self.lost = []           # recently lost confirmed tracks (for re-acquisition)
@@ -155,8 +160,12 @@ class Detector:
         self.next_event = 1
         self.clusters = []
 
-    def filter(self, pts, sensor_xy=None):
-        """pts: (N, 5) map-frame xyz + intensity + velocity. Returns the foreground points."""
+    def filter(self, pts, sensor_xy=None, sensor_vel=None):
+        """
+        pts: (N, 5) map-frame xyz + intensity + velocity. Returns the foreground points.
+
+        sensor_vel: radar velocity (vx, vy) in the map frame, for static_doppler.
+        """
         if len(pts) == 0:
             return pts
         keep = (pts[:, 2] > Z_MIN) & (pts[:, 2] < Z_MAX)
@@ -171,6 +180,9 @@ class Detector:
             if self.snr_db > 0:
                 keep &= pts[:, I_COL] >= self.snr_db - self.snr_db_per_m * r
             pts = pts[keep]
+        if (self.static_doppler > 0 and len(pts) and sensor_xy is not None
+                and sensor_vel is not None):
+            pts = pts[np.abs(ground_doppler(pts, sensor_xy, sensor_vel)) >= self.static_doppler]
         return pts
 
     def cluster(self, acc, sensor_xy=None):
@@ -200,19 +212,20 @@ class Detector:
             clusters = merge_close(clusters, self.absorb_m, vels, self.doppler_k)
         return clusters
 
-    def update(self, pts_map, t, sensor_xy=None):
+    def update(self, pts_map, t, sensor_xy=None, sensor_vel=None):
         """
         Returns a list of Track objects that were confirmed in this update (one alert each).
 
         pts_map: (N, 3) xyz or (N, 5) xyz + intensity + velocity in the map frame; sensor_xy: radar
-        position in the map (needed by the range-dependent options).
+        position in the map (needed by the range-dependent options); sensor_vel: radar velocity
+        in the map (needed by static_doppler).
         """
         pts = np.asarray(pts_map, dtype=float)
         if pts.ndim != 2 or len(pts) == 0:
             pts = np.zeros((0, 5))
         elif pts.shape[1] < 5:   # xyz only: no intensity / velocity
             pts = np.column_stack([pts, np.zeros((len(pts), 5 - pts.shape[1]))])
-        self.frames.append(self.filter(pts, sensor_xy))
+        self.frames.append(self.filter(pts, sensor_xy, sensor_vel))
         acc = np.vstack(list(self.frames))
         clusters = self.cluster(acc, sensor_xy)
         self.clusters = clusters
@@ -450,3 +463,19 @@ def predict(tr, t):
 def clamp_speed(vel):
     speed = np.linalg.norm(vel)
     return vel * (MAX_SPEED / speed) if speed > MAX_SPEED else vel
+
+
+def ground_doppler(pts, sensor_xy, sensor_vel):
+    """
+    Radial velocity of each point with the radar's own motion removed: 0 for static things.
+
+    The TI radar reports (target velocity - radar velocity) . ray, positive away from the radar
+    (checked on the room recordings: the sign matches each walker's range change). Adding the
+    radar velocity's component along the ray leaves the target's own. Planar: the ray's
+    elevation is ignored (under 6 % of the radar speed within 20 deg).
+    """
+    ray = pts[:, :2] - np.asarray(sensor_xy, dtype=float)
+    r = np.hypot(ray[:, 0], ray[:, 1])
+    along = np.divide(ray @ np.asarray(sensor_vel, dtype=float), r,
+                      out=np.zeros(len(pts)), where=r > 1e-6)
+    return pts[:, V_COL] + along

@@ -12,9 +12,13 @@ continuous:=false: the detector reads /radar/points, which the panel fills only 
   Scan once (6 s) or Scan while parked.
 
 No site map: the detector runs without a wall mask and without map bounds. Tracking uses the
-real-radar settings (detection.REAL_RADAR_TRACKING + params/room_improved.yaml). Events go to
-PostgreSQL (db_dsn) or, when it is unreachable, to the SQLite file sqlite_path, which the panel
-reads too. Other options: panel:=false, operator:=<name>.
+real-radar settings (detection.REAL_RADAR_TRACKING + params/room_improved.yaml). Those were tuned
+on recordings with the radar's clutter removal on, so the detector drops static returns itself:
+static_doppler:=0.2 (default) removes points whose radial velocity, corrected for the B2's own
+motion, is under 0.2 m/s (chairs, walls). The radar can then keep clutter removal off for the
+obstacle map. static_doppler:=0.0 turns it off. Events go to PostgreSQL (db_dsn) or, when it is
+unreachable, to the SQLite file sqlite_path, which the panel reads too. Other options:
+panel:=false, operator:=<name>.
 """
 import os
 
@@ -35,7 +39,9 @@ def setup(context):
                           'room_improved.yaml')
     actions = [
         Node(package='rigsa_alpha', executable='detector', output='screen',
-             parameters=[REAL_RADAR_TRACKING, params, {'room': False, 'wall_mask': False}],
+             parameters=[REAL_RADAR_TRACKING, params,
+                         {'room': False, 'wall_mask': False,
+                          'static_doppler': float(a['static_doppler'])}],
              remappings=[('/radar/points', '/radar/live_points')] if continuous else []),
         Node(package='rigsa_alpha', executable='event_logger', output='screen',
              parameters=[{'db_dsn': a['db_dsn'], 'sqlite_path': sqlite_path,
@@ -54,6 +60,9 @@ def generate_launch_description():
         DeclareLaunchArgument('continuous', default_value='true',
                               description='detector reads every live cloud (true) or only '
                                           'panel scans (false)'),
+        DeclareLaunchArgument('static_doppler', default_value='0.2',
+                              description='m/s: drop points slower than this after removing '
+                                          "the B2's own motion (static clutter); 0 = off"),
         DeclareLaunchArgument('panel', default_value='true'),
         DeclareLaunchArgument('operator', default_value='operator'),
         DeclareLaunchArgument('db_dsn', default_value=DEFAULT_DSN),

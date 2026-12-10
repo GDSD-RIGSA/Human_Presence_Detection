@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from rigsa_alpha.detection import (MAX_SPEED, BackgroundMask, Detector, assign, clamp_speed,
-                                   dbscan, merge_close)
+                                   dbscan, ground_doppler, merge_close)
 
 
 def empty_room():
@@ -55,6 +55,65 @@ def test_without_a_mask_a_person_far_from_the_odometry_origin_is_still_detected(
     # Assert
     assert len(alerts) == 1
     assert abs(alerts[0].pos[0] - 31.0) < 1.0
+
+
+def chair_and_walker(rng, k, radar_xy=(0.0, 0.0), radar_vel=(0.0, 0.0)):
+    """
+    One frame without clutter removal: a static chair and a person walking past it.
+
+    Radial velocities as the TI radar reports them: (target - radar velocity) . ray.
+    """
+    radar_xy, radar_vel = np.asarray(radar_xy), np.asarray(radar_vel)
+    out = []
+    for (x, y), vel in (((3.0, 1.0), np.zeros(2)),
+                        ((5.0 - 0.1 * k, -1.0), np.array([-1.0, 0.0]))):
+        xyz = person_points(rng, x, y, 7)
+        ray = xyz[:, :2] - radar_xy
+        doppler = (ray @ (vel - radar_vel)) / np.hypot(ray[:, 0], ray[:, 1])
+        out.append(np.column_stack([xyz, np.full(7, 20.0), doppler]))
+    return np.vstack(out)
+
+
+@pytest.mark.parametrize('static_doppler, chair_alerts', [(0.0, 1), (0.2, 0)])
+def test_parked_radar_without_clutter_removal_alerts_on_a_chair_unless_static_points_drop(
+        static_doppler, chair_alerts):
+    # Arrange
+    rng = np.random.default_rng(4)
+    det = Detector(None, static_doppler=static_doppler)
+    alerts = []
+    # Act
+    for k in range(30):
+        alerts += det.update(chair_and_walker(rng, k), k * 0.1, sensor_xy=(0.0, 0.0),
+                             sensor_vel=(0.0, 0.0))
+    # Assert: the walker always gives one alert; the chair only without the filter
+    near_chair = [a for a in alerts if np.hypot(*(a.pos - (3.0, 1.0))) < 0.5]
+    assert len(near_chair) == chair_alerts
+    assert len(alerts) - len(near_chair) == 1
+
+
+def test_walking_radar_drops_the_chair_once_its_own_motion_is_removed():
+    # Arrange: the radar walks forward at 0.5 m/s, so the chair's raw Doppler is not zero
+    rng = np.random.default_rng(5)
+    det = Detector(None, static_doppler=0.2)
+    alerts = []
+    # Act
+    for k in range(30):
+        radar = (0.05 * k - 1.5, 0.0)
+        alerts += det.update(chair_and_walker(rng, k, radar, (0.5, 0.0)), k * 0.1,
+                             sensor_xy=radar, sensor_vel=(0.5, 0.0))
+    # Assert: only the walker
+    assert len(alerts) == 1
+    assert alerts[0].pos[1] == pytest.approx(-1.0, abs=0.5)
+
+
+def test_ground_doppler_is_zero_for_static_points_and_the_target_speed_for_movers():
+    # Arrange: radar at the origin moving +x at 0.5 m/s; one static point ahead, one moving away
+    pts = np.array([[2.0, 0.0, 1.0, 20.0, -0.5],    # static: approached at the radar's speed
+                    [0.0, 2.0, 1.0, 20.0, 1.0]])    # walking away along +y at 1 m/s
+    # Act
+    v = ground_doppler(pts, (0.0, 0.0), (0.5, 0.0))
+    # Assert
+    assert v == pytest.approx([0.0, 1.0])
 
 
 def test_single_noise_points_raise_no_alert():
