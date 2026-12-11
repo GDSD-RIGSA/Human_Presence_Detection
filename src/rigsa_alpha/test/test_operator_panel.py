@@ -452,6 +452,31 @@ def test_saved_event_location_follows_selected_event_when_an_alert_arrives(panel
     assert 'Estimated person: x 1.00 m, y -0.50 m' in panel.event_location.text()
 
 
+def test_real_b2_pins_saved_events_on_the_live_map_without_a_route(qapp, store, monkeypatch):
+    monkeypatch.setattr(QApplication, 'beep', staticmethod(lambda: None))
+    node = SimpleNamespace(
+        create_publisher=lambda *a, **k: SimpleNamespace(publish=lambda m: None),
+        create_subscription=lambda *a, **k: None,
+        get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=100)))
+    live = OperatorPanel(node, store, 'alice', real_b2=True)
+    try:
+        assert live.route_epoch is None
+        run = store.start_run('real_b2')
+        first = db_alert(1)
+        first.update(x=-0.44, y=0.70)
+        second = db_alert(2, track='P2')
+        second.update(x=-0.41, y=0.98)
+        store.add_alert(run, first)
+        store.add_alert(run, second)
+        live.reload_table()
+
+        pins = {event: (px, py) for _, event, _, _, _, px, py in live.route_plot.events}
+        assert pins == {1: pytest.approx((-0.44, 0.70)), 2: pytest.approx((-0.41, 0.98))}
+        assert live.route_plot.selected_event is not None
+    finally:
+        live.close()
+
+
 @pytest.mark.parametrize('action, display', [('ack', 'ACK'), ('false_alarm', 'FALSE ALARM')])
 def test_selected_older_alert_is_handled_without_changing_latest(panel, store, action, display):
     run = fill(store, 2)

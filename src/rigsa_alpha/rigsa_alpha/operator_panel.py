@@ -665,14 +665,17 @@ class OperatorPanel(QWidget):
         return rows[0].row() if rows else None
 
     def refresh_route_events(self, selected_row):
-        if self.route_epoch is None:
+        # A simulated route pins only the events since it started. The real B2 has no route:
+        # pin every event of the current patrol run (the rows the table shows).
+        epoch = 0 if self.real_b2 else self.route_epoch
+        if epoch is None:
             return
         pins = []
         for row in self.history_rows:
             row_id, _, event, _, detected, _, _, _, rx, ry, yaw, px, py = row
             if isinstance(detected, str):
                 detected = datetime.fromisoformat(detected)
-            if round(detected.timestamp() * 1e9) >= self.route_epoch:
+            if round(detected.timestamp() * 1e9) >= epoch:
                 pins.append((row_id, event, rx, ry, yaw, px, py))
         self.route_plot.events = tuple(pins)
         self.route_plot.selected_event = selected_row[0] if selected_row else None
