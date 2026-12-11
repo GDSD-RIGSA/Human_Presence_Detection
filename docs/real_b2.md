@@ -100,7 +100,7 @@ recording's own TF:
 
 ```bash
 ros2 bag record -o ~/rigsa_bags/walk_$(date +%Y%m%d_%H%M) \
-  /radar/live_points /tf /tf_static /tracks /alerts
+  /radar/live_points /tf /tf_static /tracks /alerts /radar/foreground /scene_mark
 python3 src/rigsa_alpha/tools/replay_walk.py ~/rigsa_bags/walk_* --expect 1 --svg walk.svg
 python3 src/rigsa_alpha/tools/replay_walk.py ~/rigsa_bags/walk_* --expect 1 \
   --sweep static_doppler=0,0.15,0.2,0.3 --sweep reacquire_m=1.5,3.0 --csv runs.csv
@@ -116,6 +116,71 @@ track paths and alerts of the first run. A person walking across the radar's
 view (radial velocity near zero) is dropped by `static_doppler` for a moment
 and held in place; `reacquire_m` decides whether they keep their ID, so tune
 the two together.
+
+### Mark what really happened
+
+Alert counts alone can hide a false alert plus a missed person. While
+recording, run `tools/scene_mark.py` in a third terminal with the same
+environment as the launch, and type a line the moment something happens:
+
+```bash
+python3 src/rigsa_alpha/tools/scene_mark.py
+# 1            one person is now in the radar's view (0 = nobody, 2 = two ...)
+# s 2 0.5      the person stands on the floor mark 2 m ahead, 0.5 m left of the B2 start
+# chair        any other text is a note
+```
+
+Marks go on `/scene_mark` (JSON with the press time, so a late recorder still
+places them right) and into `~/rigsa_bags/scene_marks.log`. A floor mark lasts
+until the next mark; type the people count again when the person walks off.
+Measure floor marks from the floor point under the B2's body centre where it
+starts, x along its heading, y to its left; do floor-mark scenes before the B2
+walks away, since odometry drifts.
+
+`replay_walk.py` reads the marks and an optional `truth.yaml` in the bag
+folder (`people: N` replaces `--expect`; `marks: [{t: 4.0, label: people 1}]`
+adds forgotten marks, t in seconds from the first cloud), and then also prints:
+coverage (frames with the people in view tracked), ghost frames (more tracks
+than people), false alerts (raised while the marks say nobody), confirm time
+after each arrival, extra IDs, and for floor marks the median error and the
+track's median offset (ahead, left). A constant offset across marks points at
+the mount. The same columns go to `--csv`; `--svg` draws the floor marks.
+
+### Check each recording on the spot
+
+Right after each scene, check the newest bag before people leave:
+
+```bash
+python3 src/rigsa_alpha/tools/check_bag.py --expect 1     # newest folder in ~/rigsa_bags
+```
+
+It prints the radar rate, pose coverage, the mount in the bag, the marks, how
+far the B2 walked and turned, the replay against the marks and, with enough
+walking, the mount calibration. `REDO` lines mean the recording can't be used
+for tuning (no pose, no mount, no radar); `NOTE` lines are worth knowing (no
+marks, too few turns for calibration, live and replay alert counts differ).
+Exit code 1 when anything says `REDO`. `--no-cal` skips the calibration.
+
+### Calibrate the mount and timing from a recording
+
+With clutter removal off, walls are in every frame. `tools/calibrate_mount.py`
+fits the radar mount and the radar/pose time offset to them: yaw, pitch (and
+the offset) so each static point's Doppler matches the B2's own motion, and,
+when the B2 turned at least 45°, the offset and x/y so the accumulated walls
+are sharpest. z and roll stay as recorded.
+
+```bash
+python3 src/rigsa_alpha/tools/calibrate_mount.py ~/rigsa_bags/walk_empty_* --svg walls.svg
+```
+
+Best on "B2 walks, nobody around" with a few turns. It prints the suggested
+`RADAR_MOUNT`, the `--pose-offset` for `replay_walk.py`, and for each value the
+range scoring within 1 % of the best; "not constrained here" means this
+recording can't tell (straight walking can't fix x/y). `walls.svg` shows the
+accumulated static returns with the bag mount and the calibrated one. On a
+synthetic recording (true yaw 4°, pitch 8°, pose 0.1 s late) it returns 4.1°,
+7.9°, -0.10 s; x/y only within ~5 cm. The pose offset is a replay option, not
+a live one yet.
 
 ## 1. Set up the field network
 

@@ -3,7 +3,10 @@
 
 Record on the operator machine while real_b2.launch.py runs:
 
-    ros2 bag record -o ~/rigsa_bags/walk_<when> /radar/live_points /tf /tf_static /tracks /alerts
+    ros2 bag record -o ~/rigsa_bags/walk_<when> /radar/live_points /tf /tf_static /tracks /alerts \
+      /radar/foreground /scene_mark
+
+and mark what really happens with tools/scene_mark.py while recording.
 
 Then, with Humble and the workspace sourced:
 
@@ -20,8 +23,28 @@ static_doppler, no map, no wall mask). A run therefore shows what the field laun
   --expect    number of different people who walked in each recording; other alert counts are
               marked
   --csv       one row per bag and run; --svg  map of the first run of the first bag
+  --truth     ground truth for every bag (default: <bag>/truth.yaml when present)
 "Still tracks" are confirmed tracks that stayed within STILL_M for at least STILL_S: likely
 furniture or walls rather than people.
+
+Ground truth comes from the /scene_mark marks recorded in the bag (tools/scene_mark.py) and an
+optional truth.yaml in the bag folder, which can add the marks that were forgotten:
+
+    people: 1                  # different people in the recording (what --expect says)
+    marks:                     # extra marks, t in seconds from the first radar cloud
+      - {t: 4.0, label: people 1}
+      - {t: 21.5, label: people 0}
+
+Mark labels: "people N" = from now on N people are in the radar's view; "spot X Y" = from now
+on the person stands on a floor mark X m ahead of and Y m left of where the B2 started, until
+the next mark. Anything else is a note. With marks the run also reports:
+  coverage   share of frames with at least N people tracked (frames with N >= 1)
+  ghosts     share of frames with more tracks than people in view (any N, including 0)
+  false      alerts raised while the marks say nobody is in view
+  confirm    seconds from each "people N" increase until N people are tracked
+  extra IDs  different confirmed IDs while people were in view, minus people
+  spot       median distance from each floor mark to the nearest track, and the median offset
+             (ahead, left) of the track from the mark: a constant offset points at the mount
 """
 import argparse
 import csv
@@ -47,6 +70,8 @@ from replay_room import load_params   # noqa: E402
 
 PARAMS_YAML = os.path.join(HERE, '..', 'params', 'room_improved.yaml')
 STILL_M, STILL_S = 0.6, 3.0
+MARK_TOPIC = '/scene_mark'
+SPOT_HIT_M = 1.5      # m, a track farther than this from a floor mark does not count for it
 COLORS = ('#0072b2', '#009e73', '#cc79a7', '#e69f00', '#56b4e9', '#6b5b95')
 
 
@@ -105,12 +130,14 @@ class Recording:
         types = {t.name: t.type for t in reader.get_all_topics_and_types()}
         if topic not in types:
             raise SystemExit(f'{path}: no {topic} (topics: {", ".join(sorted(types))})')
-        wanted = [t for t in (topic, '/tf', '/tf_static', '/alerts') if t in types]
+        wanted = [t for t in (topic, '/tf', '/tf_static', '/alerts', MARK_TOPIC) if t in types]
         reader.set_filter(rosbag2_py.StorageFilter(topics=wanted))
         msgs = {t: [] for t in wanted}
+        received = {t: [] for t in wanted}
         while reader.has_next():
-            name, data, _ = reader.read_next()
+            name, data, recv_ns = reader.read_next()
             msgs[name].append(deserialize_message(data, get_message(types[name])))
+            received[name].append(recv_ns)
         self.clouds = sorted(msgs[topic], key=lambda m: stamp_ns(m.header.stamp))
         transforms = [t for m in msgs.get('/tf', []) for t in m.transforms]
         stamps = [stamp_ns(m.header.stamp) for m in self.clouds] + [
@@ -125,12 +152,170 @@ class Recording:
                 self.buffer.set_transform_static(t, 'bag')
         for t in transforms:
             self.buffer.set_transform(t, 'bag')
+        # marks: their time is relative to the first cloud on the operator's clock (bag time)
+        first_recv = min(received[topic]) if received[topic] else 0
+        self.marks = [parse_mark(m.data, recv, first_recv)
+                      for m, recv in zip(msgs.get(MARK_TOPIC, []), received.get(MARK_TOPIC, []))]
+        # a mark tool left running from an earlier recording hands its old marks over
+        self.marks = sorted((m for m in self.marks if -5.0 <= m[0] <= self.duration + 5.0),
+                            key=lambda m: m[0])
         self.live_alerts = []
         for m in msgs.get('/alerts', []):
             try:
                 self.live_alerts.append(json.loads(m.data))
             except ValueError:
                 pass
+
+
+def parse_mark(data, recv_ns, first_recv_ns):
+    """(t, label) of a /scene_mark message: JSON {"t": unix s, "label": ...} or a plain label.
+
+    t is in seconds from the first radar cloud's arrival. tools/scene_mark.py sends the press
+    time, so a mark kept by a late-joining recorder still lands where it was made; a plain
+    label (ros2 topic pub) counts from when the recorder got it.
+    """
+    try:
+        obj = json.loads(data)
+        return float(obj['t']) - first_recv_ns * 1e-9, str(obj['label']).strip()
+    except (ValueError, TypeError, KeyError):
+        return (recv_ns - first_recv_ns) * 1e-9, data.strip()
+
+
+def load_truth(path):
+    """{'people': N or None, 'marks': [(t, label)]} from a truth.yaml; empty when absent."""
+    if not path or not os.path.exists(path):
+        return dict(people=None, marks=[])
+    with open(path) as f:
+        doc = yaml.safe_load(f) or {}
+    marks = [(float(m['t']), str(m['label']).strip()) for m in doc.get('marks') or []]
+    return dict(people=doc.get('people'), marks=marks)
+
+
+def mark_command(label):
+    """('people', N), ('spot', (x, y)) or ('note', label) for a mark label."""
+    words = label.split()
+    try:
+        if len(words) == 2 and words[0] == 'people' and int(words[1]) >= 0:
+            return 'people', int(words[1])
+        if len(words) == 3 and words[0] == 'spot':
+            return 'spot', (float(words[1]), float(words[2]))
+    except ValueError:
+        pass
+    return 'note', label
+
+
+def segments(marks, duration):
+    """Spans [t0, t1) with the people in view (None before the first "people" mark) and the
+    floor mark being stood on (None, or (x, y) ahead/left of the B2 start)."""
+    out, people, spot, start = [], None, None, 0.0
+    for t, label in sorted(marks):
+        t = min(max(t, 0.0), duration)
+        if t > start:
+            out.append((start, t, people, spot))
+        start, spot = t, None          # a floor mark lasts until the next mark of any kind
+        kind, value = mark_command(label)
+        if kind == 'people':
+            people = value
+        elif kind == 'spot':
+            spot = value
+    if duration > start:
+        out.append((start, duration, people, spot))
+    return out
+
+
+def evaluate(run, marks, duration, people=None):
+    """Scores of one run against the marks (see the module doc); {} without "people" marks."""
+    spans = segments(marks, duration)
+    if not any(n is not None for _, _, n, _ in spans):
+        return {}
+    frames = run['frames']
+
+    def span_of(t):
+        for span in spans:
+            if span[0] <= t < span[1]:
+                return span
+        return spans[-1] if spans and t >= spans[-1][0] else None
+
+    covered = counted = ghosts = judged = 0
+    ids = set()
+    for t, seen in frames:
+        span = span_of(t)
+        if span is None or span[2] is None:
+            continue
+        n = span[2]
+        judged += 1
+        ghosts += len(seen) > n
+        if n:
+            counted += 1
+            covered += min(len(seen), n) / n
+            ids.update(tid for tid, _, _ in seen)
+    false = sum(1 for a in run['alerts']
+                if (span_of(a['t']) or (0, 0, None))[2] == 0)
+    confirm, prev = [], 0
+    for t0, t1, n, _ in spans:
+        if n is not None and n > prev:
+            hit = next((t for t, seen in frames if t0 <= t < t1 and len(seen) >= n), None)
+            confirm.append(None if hit is None else hit - t0)
+        prev = n if n is not None else prev
+    spot_err, spot_bias, spot_frames, spot_hits = [], [], 0, 0
+    if run['robot'] and any(sp for *_, sp in spans):
+        x0, y0, yaw0 = run['robot'][0]
+        c, s = math.cos(yaw0), math.sin(yaw0)
+        for t0, t1, _, sp in spans:
+            if sp is None:
+                continue
+            mx, my = x0 + c * sp[0] - s * sp[1], y0 + s * sp[0] + c * sp[1]
+            for t, seen in frames:
+                if not t0 <= t < t1:
+                    continue
+                spot_frames += 1
+                if not seen:
+                    continue
+                d, x, y = min((math.hypot(x - mx, y - my), x, y) for _, x, y in seen)
+                if d > SPOT_HIT_M:
+                    continue
+                spot_hits += 1
+                spot_err.append(d)
+                dx, dy = x - mx, y - my
+                spot_bias.append((c * dx + s * dy, -s * dx + c * dy))   # in the start frame
+    out = dict(coverage=covered / counted if counted else None,
+               ghosts=ghosts / judged if judged else None, false_alerts=false,
+               confirm_s=confirm, extra_ids=(len(ids) - people if people is not None else None),
+               spot_frames=spot_frames, spot_hit=spot_hits / spot_frames if spot_frames else None,
+               spot_err_m=float(np.median(spot_err)) if spot_err else None,
+               spot_bias=(tuple(float(v) for v in np.median(spot_bias, axis=0))
+                          if spot_bias else None))
+    return out
+
+
+def format_scores(sc):
+    def pct(v):
+        return '-' if v is None else f'{100 * v:.0f} %'
+    conf = ', '.join('never' if c is None else f'{c:.1f} s' for c in sc['confirm_s']) or '-'
+    line = (f'coverage {pct(sc["coverage"])}, ghosts {pct(sc["ghosts"])} of frames, '
+            f'{sc["false_alerts"]} false alert(s), confirm {conf}')
+    if sc['extra_ids'] is not None:
+        line += f', {sc["extra_ids"]:+d} extra ID(s)'
+    if sc['spot_frames']:
+        err = '-' if sc['spot_err_m'] is None else f'{sc["spot_err_m"]:.2f} m'
+        bias = ('' if sc['spot_bias'] is None else
+                ', track off by %.2f m ahead, %.2f m left' % sc['spot_bias'])
+        line += f'\n     floor marks: tracked {pct(sc["spot_hit"])}, median error {err}{bias}'
+    return line
+
+
+def csv_scores(sc):
+    """Flat CSV columns of evaluate()'s scores (empty without marks)."""
+    def num(v, digits=3):
+        return '' if v is None else round(v, digits)
+    bias = sc.get('spot_bias') or (None, None)
+    return dict(coverage=num(sc.get('coverage')), ghost_frames=num(sc.get('ghosts')),
+                false_alerts=sc.get('false_alerts', ''),
+                confirm_s=' '.join('never' if c is None else f'{c:.2f}'
+                                   for c in sc.get('confirm_s', [])),
+                extra_ids=num(sc.get('extra_ids')), spot_hit=num(sc.get('spot_hit')),
+                spot_err_m=num(sc.get('spot_err_m')), spot_ahead_m=num(bias[0]),
+                spot_left_m=num(bias[1]))
 
 
 def replay(rec, params, pose_offset=0.0):
@@ -140,7 +325,7 @@ def replay(rec, params, pose_offset=0.0):
     det = Detector(None, **params)
     offset_ns = round(pose_offset * 1e9)
     t0 = stamp_ns(rec.clouds[0].header.stamp) * 1e-9 if rec.clouds else 0.0
-    alerts, tracks, robot_path = [], {}, []
+    alerts, tracks, robot_path, frames = [], {}, [], []
     no_tf = tilted = 0
     for msg in rec.clouds:
         frame = msg.header.frame_id
@@ -164,12 +349,16 @@ def replay(rec, params, pose_offset=0.0):
             alerts.append(dict(t=t - t0, track=tr.id, event=tr.event, x=float(tr.pos[0]),
                                y=float(tr.pos[1]), distance=dist, bearing=bearing,
                                n_points=int(tr.n_points)))
+        seen = []
         for tr in det.confirmed_tracks():
             tracks.setdefault(tr.id, []).append((t - t0, float(tr.pos[0]), float(tr.pos[1]),
                                                  tr.event))
+            seen.append((tr.id, float(tr.pos[0]), float(tr.pos[1])))
+        frames.append((t - t0, seen))
     still = still_tracks(tracks)
     lives = [rows[-1][0] - rows[0][0] for rows in tracks.values()]
-    return dict(alerts=alerts, tracks=tracks, still=still, robot=robot_path, no_tf=no_tf,
+    return dict(alerts=alerts, tracks=tracks, still=still, robot=robot_path, frames=frames,
+                no_tf=no_tf,
                 tilted=tilted, mean_track_s=float(np.mean(lives)) if lives else 0.0)
 
 
@@ -189,9 +378,25 @@ def describe(params, base):
     return ', '.join(f'{k}={v}' for k, v in sorted(changed.items())) or 'field tuning'
 
 
-def render_svg(rec, run, title):
-    """Top-down map: robot path, each confirmed track's path, alerts, still tracks."""
+def spot_positions(run, marks):
+    """[(label, x, y)] in the map of the "spot X Y" marks, placed from the B2's first pose."""
+    if not run['robot']:
+        return []
+    x0, y0, yaw0 = run['robot'][0]
+    c, s = math.cos(yaw0), math.sin(yaw0)
+    out = []
+    for _, label in marks:
+        kind, value = mark_command(label)
+        if kind == 'spot':
+            out.append((label, x0 + c * value[0] - s * value[1], y0 + s * value[0] + c * value[1]))
+    return out
+
+
+def render_svg(rec, run, title, marks=()):
+    """Top-down map: robot path, each confirmed track's path, alerts, still tracks, floor marks."""
+    spots = spot_positions(run, marks)
     layers = [np.array([r[:2] for r in run['robot']]).reshape(-1, 2)]
+    layers += [np.array([(x, y) for _, x, y in spots]).reshape(-1, 2)]
     layers += [np.array([(x, y) for _, x, y, _ in rows]) for rows in run['tracks'].values()]
     layers += [np.array([[a['x'], a['y']] for a in run['alerts']]).reshape(-1, 2)]
     xy = np.vstack([layer for layer in layers if len(layer)] or [np.zeros((1, 2))])
@@ -235,6 +440,11 @@ def render_svg(rec, run, title):
         parts.append(f'<circle cx="{a:.1f}" cy="{b:.1f}" r="5" fill="{color}"/>'
                      f'<text x="{a + 8:.1f}" y="{b - 6:.1f}" fill="{color}">'
                      f'{escape(label)}</text>')
+    for label, x, y in spots:
+        a, b = px(x, y)
+        parts.append(f'<rect x="{a - 6:.1f}" y="{b - 6:.1f}" width="12" height="12" fill="none" '
+                     f'stroke="#5d4037" stroke-width="2"/><text x="{a + 9:.1f}" y="{b - 8:.1f}" '
+                     f'fill="#5d4037">{escape(label)}</text>')
     for alert in run['alerts']:
         a, b = px(alert['x'], alert['y'])
         parts.append(f'<circle cx="{a:.1f}" cy="{b:.1f}" r="7" fill="none" stroke="#d81b60" '
@@ -242,7 +452,7 @@ def render_svg(rec, run, title):
                      f'#{alert["event"]} {alert["t"]:.1f} s</text>')
     parts.append(f'<text x="{pad}" y="{height - 12}">Teal: B2 odometry · coloured: confirmed '
                  'track paths · pink rings: alerts (event, time) · grey: still tracks · '
-                 'map frame, metres</text>')
+                 'brown squares: floor marks · map frame, metres</text>')
     return '\n'.join([*parts, '</g></svg>']) + '\n'
 
 
@@ -258,6 +468,7 @@ def main():
     ap.add_argument('--expect', type=int, help='people who walked in each recording')
     ap.add_argument('--csv')
     ap.add_argument('--svg')
+    ap.add_argument('--truth', help='truth.yaml for every bag (default: <bag>/truth.yaml)')
     a = ap.parse_args()
     base = field_params(a.params)
     base.update(parse_overrides(a.set))
@@ -267,17 +478,25 @@ def main():
     rows = []
     for bag in a.bags:
         rec = Recording(bag, a.topic)
+        truth = load_truth(a.truth or os.path.join(bag, 'truth.yaml'))
+        marks = sorted(rec.marks + truth['marks'])
+        expect = a.expect if a.expect is not None else truth['people']
         print(f'== {rec.name}: {len(rec.clouds)} clouds over {rec.duration:.1f} s; the live run '
               f'raised {len(rec.live_alerts)} alert(s)')
+        if marks:
+            print('   marks: ' + ', '.join(f'{t:.1f} s {label}' for t, label in marks))
         for i, combo in enumerate(combos):
             params = dict(base, **dict(zip(keys, combo)))
             run = replay(rec, params, a.pose_offset)
             n = len(run['alerts'])
-            verdict = '' if a.expect is None else (' OK' if n == a.expect
-                                                   else f' expected {a.expect}')
+            verdict = '' if expect is None else (' OK' if n == expect
+                                                 else f' expected {expect}')
+            scores = evaluate(run, marks, rec.duration, expect)
             print(f'  {describe(params, field_params(a.params))}: {n} alert(s), '
                   f'{len(run["still"])} still track(s), {len(run["tracks"])} track(s), '
                   f'mean track {run["mean_track_s"]:.1f} s{verdict}')
+            if scores:
+                print('     ' + format_scores(scores))
             if len(combos) == 1:
                 for al in run['alerts']:
                     side = 'left' if al['bearing'] >= 0 else 'right'
@@ -292,11 +511,12 @@ def main():
                              still=len(run['still']), tracks=len(run['tracks']),
                              mean_track_s=round(run['mean_track_s'], 2), no_tf=run['no_tf'],
                              tilted=run['tilted'], pose_offset=a.pose_offset,
-                             expected=a.expect if a.expect is not None else ''))
+                             expected=expect if expect is not None else '',
+                             **csv_scores(scores)))
             if a.svg and bag == a.bags[0] and i == 0:
                 with open(a.svg, 'w') as f:
                     f.write(render_svg(rec, run, f'{rec.name} · '
-                                       f'{describe(params, field_params(a.params))}'))
+                                       f'{describe(params, field_params(a.params))}', marks))
                 print(f'     wrote {a.svg}')
     if a.csv:
         with open(a.csv, 'w', newline='') as f:
