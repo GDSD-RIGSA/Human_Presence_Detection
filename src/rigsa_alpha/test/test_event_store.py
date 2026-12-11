@@ -13,7 +13,7 @@ try:
     CONNECT_ERRORS = (psycopg2.OperationalError,)
 except ImportError:   # psycopg2 missing: only the SQLite side can run
     CONSTRAINT_ERRORS = (sqlite3.IntegrityError,)
-    CONNECT_ERRORS = ()
+    CONNECT_ERRORS = (ImportError,)   # without psycopg2, fallback=False fails on the import
 
 PG_DSN = os.environ.get('RIGSA_TEST_DSN', DEFAULT_DSN)
 TEST_SCHEMA = 'rigsa_test'

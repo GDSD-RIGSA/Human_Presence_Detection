@@ -12,6 +12,7 @@ def _missing(module):
 
 collect_ignore = []
 if _missing('mujoco'):   # pip install mujoco
-    collect_ignore += ['test_mujoco_world.py', 'test_radar_sim_node.py']
+    collect_ignore += ['test_make_unitree_scene.py', 'test_mujoco_world.py',
+                       'test_radar_sim_node.py', 'test_sim_demo.py']
 if _missing('python_qt_binding'):   # apt install ros-humble-python-qt-binding
     collect_ignore += ['test_operator_panel.py']
