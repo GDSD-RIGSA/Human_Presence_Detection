@@ -5,6 +5,63 @@ odometry to the Humble laptop. The laptop does not join the Unitree domain.
 Move the B2 with its dedicated remote. Do not start the simulation bridge,
 stand node, or full robot launch.
 
+## Remote read through RIGSA
+
+On RIGSA's `pc4` (`.164`), team accounts cannot send UDP to the tailnet or LAN
+(`/usr/local/lib/b2/corte.nft`), so the field DDS setup below cannot reach an
+off-box operator from there. RIGSA's supported route is *lectura remota*: a
+read-only zenoh bridge on `pc4` (`127.0.0.1:30447`) that serves the sensor
+mirror's allow-listed topics (domain 42), reached through `ssh -L`. It works
+only during a RIGSA access window.
+
+- **Pose:** works today (`rt/sportmodestate`).
+- **Radar:** needs RIGSA to add `^rt/radar/live_points$` to the `allow` list
+  in `/usr/local/lib/b2/lectura-remota/b2.json5`, and the radar running on
+  `pc4` with `scripts/run_pc4_radar.sh`.
+
+Operator (Humble):
+
+```bash
+scripts/setup_remote_b2.sh            # once: zenoh-bridge-dds 1.10.2 + unitree_go messages, no sudo
+scripts/run_remote_b2.sh --check      # verify map -> base_link for 10 s and report the radar rate
+RADAR_MOUNT="x y z yaw pitch roll" scripts/run_remote_b2.sh   # run until Ctrl+C
+```
+
+`pc4` (Foxy), from its checkout or without one:
+
+```bash
+scripts/run_pc4_radar.sh --check      # mode, DDS, XDS110 ports, profile, deps; starts nothing
+scripts/run_pc4_radar.sh              # radar -> /radar/live_points on 42/lo, CycloneDDS; Ctrl+C stops
+ssh <pc4> 'bash -s -- --check' < scripts/run_pc4_radar.sh
+```
+
+On `pc4` the radar runs with CycloneDDS on 42 over `lo`, next to RIGSA's
+mirror; Foxy's Fast DDS on 42 fails there (`bad_alloc`, no discovery). The
+script refuses to run unless `~/sdk/entorno.sh` selects the mirror, and writes
+its DDS file on each start (`pc4` empties `/run/user/<uid>` at logout).
+
+The operator launcher checks the access window over SSH, opens the tunnel and
+runs a local client bridge on a loopback-only domain (42). From there,
+`b2_live_pose tap | relay` publishes `/tf` map -> base_link (20 Hz,
+`POSE_RATE_HZ`) and `b2_radar.cloud_relay` republishes `/radar/live_points`,
+both on `ROS_DOMAIN_ID=7`. `RADAR_MOUNT` publishes the static base_link ->
+radar_link. Both relays stamp with the operator's receive time, so pose and
+radar share one clock and `pc4`'s clock offset does not matter
+(`RADAR_KEEP_STAMP=1` keeps `pc4`'s cloud stamps when clocks are synchronised).
+The local bridge only sends subscriptions (zenoh access control), and RIGSA's
+bridge only accepts them, so no data goes back towards the robot. If a process
+stops or the window closes, everything stops. Logs: `log/remote_b2_*.log`.
+
+Everything on the operator side uses CycloneDDS on `lo`. Start the panel with
+the environment the launcher prints:
+
+```bash
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
+  CYCLONEDDS_URI=file://$HOME/.local/share/rigsa-remote-b2/cyclonedds-lo.xml \
+  ROS_DOMAIN_ID=7 ROS_LOCALHOST_ONLY=0
+ros2 run rigsa_alpha operator_panel --ros-args -p real_b2:=true
+```
+
 ## 1. Set up the field network
 
 Synchronize both clocks. Use wired LAN IPv4 addresses, or Tailscale IPv4
