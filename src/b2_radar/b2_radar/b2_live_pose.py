@@ -170,6 +170,11 @@ def main():
             node.get_logger().warn('Pose pipe closed; no more TF will be published')
     except KeyboardInterrupt:
         pass
+    except Exception:
+        # rclpy's own SIGINT/SIGTERM handler shuts the context down; spin() can then fail with
+        # "context is not valid". That is a normal stop (e.g. a launcher's kill), not an error.
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
