@@ -583,3 +583,16 @@ def test_style_has_a_colour_and_title_for_every_alert_state():
     assert set(operator_panel.STYLE) == {'new', 'ack', 'false_alarm', 'none'}
     assert set(operator_panel.STATUS_TEXT) == set(operator_panel.STATUS_COLOR) == {
         'new', 'ack', 'false_alarm'}
+
+
+def test_obstacle_cells_are_drawn_to_scale_but_capped_when_zoomed_in():
+    from python_qt_binding.QtCore import QPointF
+    from rigsa_alpha.obstacle_grid import CELL_M
+    from rigsa_alpha.route_plot import OBSTACLE_MAX_PX, obstacle_rect
+    center = QPointF(50.0, 80.0)
+    far = obstacle_rect(center, scale=10.0)          # zoomed out: 40 cm = 4 px, to scale
+    near = obstacle_rect(center, scale=100.0)        # zoomed in: 40 cm would be 40 px
+    assert far.width() == pytest.approx(CELL_M * 10.0)
+    assert near.width() == near.height() == pytest.approx(OBSTACLE_MAX_PX)
+    for rect in (far, near):
+        assert (rect.center().x(), rect.center().y()) == pytest.approx((50.0, 80.0))

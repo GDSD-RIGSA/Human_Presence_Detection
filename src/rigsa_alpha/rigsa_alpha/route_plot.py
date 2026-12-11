@@ -12,6 +12,7 @@ PLAN_COLOR = '#8192ab'
 PATH_COLOR = '#66dbed'
 SCAN_COLOR = '#ffc76b'
 PERSON_COLOR = '#f4a1d7'
+OBSTACLE_MAX_PX = 8.0      # obstacle cells are drawn to scale, but never bigger than this
 DRIVE_KEYS = {Qt.Key_W, Qt.Key_A, Qt.Key_S, Qt.Key_D,
               Qt.Key_Up, Qt.Key_Left, Qt.Key_Down, Qt.Key_Right}
 
@@ -163,9 +164,8 @@ class RoutePlot(QWidget):
         for ix, iy in self.obstacles:
             x, y = ix * CELL_M, iy * CELL_M
             if xmin - CELL_M <= x <= xmax and ymin - CELL_M <= y <= ymax:
-                size = CELL_M * scale
-                q = point(x, y + CELL_M)
-                p.fillRect(QRectF(q.x(), q.y(), size, size), QColor('#dc7026'))
+                p.fillRect(obstacle_rect(point(x + CELL_M / 2, y + CELL_M / 2), scale),
+                           QColor('#dc7026'))
         if self.plan:
             p.setPen(QPen(QColor(PLAN_COLOR), 7, Qt.DashLine))
             p.drawPolyline(QPolygonF([point(*xy) for xy in self.plan]))
@@ -215,3 +215,9 @@ class RoutePlot(QWidget):
         p.setBrush(QColor(color))
         p.drawPolygon(QPolygonF([tip, tail + side, tail - side]))
         p.setPen(QColor(color))
+
+
+def obstacle_rect(center, scale):
+    """Square marker for one obstacle cell, centred on the cell, capped at OBSTACLE_MAX_PX."""
+    size = min(CELL_M * scale, OBSTACLE_MAX_PX)
+    return QRectF(center.x() - size / 2, center.y() - size / 2, size, size)
