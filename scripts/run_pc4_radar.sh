@@ -7,10 +7,11 @@
 # Without the repo on pc4:  ssh <pc4> 'bash -s -- --check' < scripts/run_pc4_radar.sh
 #
 # Touches only the radar's serial ports. No robot topics, SDK or motion. Refuses to run unless
-# ~/sdk/entorno.sh selects RIGSA's read-only mirror (domain 42 on lo): never during a real-channel test.
+# ~/sdk/entorno.sh selects RIGSA's read-only mirror (domain 42 on lo), or, with RADAR_ALLOW_IN_TEST=1,
+# an in-person test for this account (the radar still uses only 42 on lo, never domain 0 or eth0).
 # CycloneDDS, not Fast DDS: Foxy's Fast DDS on 42 fails next to the mirror (bad_alloc, no discovery).
 # The DDS file is written on every start: pc4 empties /run/user/<uid> when the last session ends.
-# Settings (environment): PC4_REPO, RADAR_CFG, CLUTTER_REMOVAL (false).
+# Settings (environment): PC4_REPO, RADAR_CFG, CLUTTER_REMOVAL (false), RADAR_ALLOW_IN_TEST (0).
 set -o pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")/.." 2>/dev/null && pwd)"
@@ -28,7 +29,7 @@ CHECK=0
 case "${1:-}" in
     '') ;;
     --check) CHECK=1 ;;
-    -h|--help) sed -n '2,14p' "$0" 2>/dev/null || true; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0" 2>/dev/null || true; exit 0 ;;
     *) die "unknown option '$1'" ;;
 esac
 
@@ -36,10 +37,22 @@ problems=0
 ok() { say "ok   $*"; }
 bad() { say "FAIL $*"; problems=$((problems + 1)); }
 
-# 1. RIGSA mode: only the read-only mirror (42 on lo).
+# 1. RIGSA mode: the read-only mirror (42 on lo). During an in-person test for THIS account
+#    (entorno.sh: 0 eth0, /run/b2-canal-real = our user), only with RADAR_ALLOW_IN_TEST=1. The radar
+#    still publishes only on domain 42 over lo (corte.nft allows 17900-18149 on lo in a test); it never
+#    uses domain 0 or eth0. Any other mode is refused.
 mode=$( source "$HOME/sdk/entorno.sh" >/dev/null 2>&1 && echo "$B2_DOMINIO $B2_INTERFAZ" )
-[ "$mode" = "42 lo" ] || die "RIGSA mode is '${mode:-unknown}', not the mirror (42 lo): ask RIGSA; do not run"
-ok "RIGSA mode: mirror, domain 42 on lo"
+if [ "$mode" = "42 lo" ]; then
+    ok "RIGSA mode: mirror, domain 42 on lo"
+elif [ "$mode" = "0 eth0" ] && [ "$(cat /run/b2-canal-real 2>/dev/null)" = "$(id -un)" ] &&
+     [ "${RADAR_ALLOW_IN_TEST:-0}" = 1 ]; then
+    ok "RIGSA mode: in-person test (0 eth0) for $(id -un); RADAR_ALLOW_IN_TEST=1: radar stays on 42/lo"
+    logger -t rigsa-pc4-radar "radar started during in-person test with RADAR_ALLOW_IN_TEST=1 (42/lo only)" 2>/dev/null || true
+elif [ "$mode" = "0 eth0" ]; then
+    die "RIGSA in-person test (0 eth0): set RADAR_ALLOW_IN_TEST=1 only if RIGSA agreed (radar stays on 42/lo)"
+else
+    die "RIGSA mode is '${mode:-unknown}', not the mirror (42 lo): ask RIGSA; do not run"
+fi
 
 # 2. ROS 2 Foxy with CycloneDDS, repo, profile, Python deps.
 [ -f /opt/ros/foxy/setup.bash ] && ok "ROS 2 Foxy" || bad "ROS 2 Foxy not found"

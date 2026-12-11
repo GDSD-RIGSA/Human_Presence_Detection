@@ -38,7 +38,11 @@ ssh <pc4> 'bash -s -- --check' < scripts/run_pc4_radar.sh
 On `pc4` the radar runs with CycloneDDS on 42 over `lo`, next to RIGSA's
 mirror; Foxy's Fast DDS on 42 fails there (`bad_alloc`, no discovery). The
 script refuses to run unless `~/sdk/entorno.sh` selects the mirror, and writes
-its DDS file on each start (`pc4` empties `/run/user/<uid>` at logout).
+its DDS file on each start (`pc4` empties `/run/user/<uid>` at logout). During a
+RIGSA in-person (walking) test for this account, `entorno.sh` selects the real
+channel (`0 eth0`); `RADAR_ALLOW_IN_TEST=1` lets the radar start anyway, still
+only on 42 over `lo`, when RIGSA runs the mirror and lectura remota in that
+session.
 
 The operator launcher checks the access window over SSH, opens the tunnel and
 runs a local client bridge on a loopback-only domain (42). From there,
