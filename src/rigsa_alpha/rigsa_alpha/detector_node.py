@@ -46,7 +46,8 @@ DEFAULT_TUNING = {'gate': GATE, 'lost_after': LOST_AFTER, 'reacquire_s': REACQUI
                   'snr_db_per_m': 0.0, 'min_points_per_m': 0.0, 'min_points_r0': 2.0,
                   'doppler_k': 0.0, 'tracker': 'greedy', 'kf_accel': 1.5, 'kf_meas': 0.3,
                   'gate_chi2': 9.21, 'absorb_m': 0.0, 'static_hold_s': 0.0, 'static_speed': 0.6,
-                  'static_radius': 1.5, 'new_track_min_points': 0, 'static_doppler': 0.0}
+                  'static_radius': 1.5, 'new_track_min_points': 0, 'static_doppler': 0.0,
+                  'height_band': True, 'ghost_filter': False, 'ghost_ratio': 1.0}
 MAX_WAIT = 3.0   # s, longest a cloud waits for its robot pose before the latest pose is used
 VEL_DT = 0.2     # s, radar velocity for static_doppler: TF change over this interval
 
@@ -68,7 +69,8 @@ class DetectorNode(Node):
             ('min_points_r0', 2.0), ('doppler_k', 0.0), ('tracker', 'greedy'), ('kf_accel', 1.5),
             ('kf_meas', 0.3),
             ('gate_chi2', 9.21), ('absorb_m', 0.0), ('static_hold_s', 0.0), ('static_speed', 0.6),
-            ('static_radius', 1.5), ('new_track_min_points', 0), ('static_doppler', 0.0))})
+            ('static_radius', 1.5), ('new_track_min_points', 0), ('static_doppler', 0.0),
+            ('height_band', True), ('ghost_filter', False), ('ghost_ratio', 1.0))})
         # true (robot:=none): no robot on the stand, so distances and bearings are measured from
         # the radar itself
         self.room = self.declare_parameter('room', False).value
@@ -291,9 +293,11 @@ def cloud_in_map(msg, transform):
     """
     Points of a radar cloud in the map frame, (N, 5) with intensity and velocity, and the 4x4
     radar pose. Points are None when the radar's up axis is far from vertical (fallen B2).
+    Up or down both count as level: the real B2's board is mounted upside down (roll 180 deg;
+    the scene turned with the B2 instead of against it), which is just as level.
     """
     T = transform_matrix(transform)
-    if T[2, 2] < math.cos(math.radians(MAX_TILT_DEG)):
+    if abs(T[2, 2]) < math.cos(math.radians(MAX_TILT_DEG)):
         return None, T
     pts = read_cloud_full(msg)   # radial velocity does not change with the frame
     if len(pts):

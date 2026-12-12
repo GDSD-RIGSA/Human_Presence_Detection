@@ -115,6 +115,11 @@ class Relay(Node):
         from tf2_ros import TransformBroadcaster
         self.declare_parameter('max_age_s', 1.0)
         self.declare_parameter('max_future_s', 0.5)
+        # true: publish base_link at z = 0 (flat floor). The B2's odometry z drifts (+0.02 m to
+        # -0.31 m seen in one session while standing the same way), which moved every radar point
+        # out of the detector's and the obstacle map's height bands.
+        self.declare_parameter('zero_z', False)
+        self.zero_z = bool(self.get_parameter('zero_z').value)
         self.max_age_ns = int(float(self.get_parameter('max_age_s').value) * 1e9)
         self.max_future_ns = int(float(self.get_parameter('max_future_s').value) * 1e9)
         self.tf = TransformBroadcaster(self)
@@ -146,6 +151,8 @@ class Relay(Node):
             return
         self.last_ns = recv_ns
         stamp = Time(sec=recv_ns // 10**9, nanosec=recv_ns % 10**9)
+        if self.zero_z:
+            pos = [pos[0], pos[1], 0.0]
         self.tf.sendTransform(make_tf(stamp, FRAME, CHILD, pos, (x, y, z, w)))
         self.sent += 1
         if self.sent == 1:

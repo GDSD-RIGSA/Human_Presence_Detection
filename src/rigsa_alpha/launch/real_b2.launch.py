@@ -41,7 +41,17 @@ def setup(context):
         Node(package='rigsa_alpha', executable='detector', output='screen',
              parameters=[REAL_RADAR_TRACKING, params,
                          {'room': False, 'wall_mask': False,
-                          'static_doppler': float(a['static_doppler'])}],
+                          'static_doppler': float(a['static_doppler']),
+                          # planar radar + drifting odometry z: a height cut only loses people
+                          'height_band': False,
+                          'ghost_filter': a['ghost_filter'].lower() in ('true', '1', 'yes'),
+                          # 2.0: keeps the room recordings' 2-4 people; 4.0 merged a close pair
+                          'ghost_ratio': 2.0},
+                         # empty = keep room_improved.yaml's value (10)
+                         ({'new_track_min_points': int(a['new_track_min_points'])}
+                          if a['new_track_min_points'] else {}),
+                         {k: float(a[k]) for k in ('min_points_per_m', 'min_points_r0')
+                          if a[k]}],
              remappings=[('/radar/points', '/radar/live_points')] if continuous else []),
         Node(package='rigsa_alpha', executable='event_logger', output='screen',
              parameters=[{'db_dsn': a['db_dsn'], 'sqlite_path': sqlite_path,
@@ -51,7 +61,8 @@ def setup(context):
         actions.append(Node(package='rigsa_alpha', executable='operator_panel', output='screen',
                             parameters=[{'db_dsn': a['db_dsn'], 'sqlite_path': sqlite_path,
                                          'operator': a['operator'], 'real_b2': True,
-                                         'continuous_detection': continuous}]))
+                                         'continuous_detection': continuous,
+                                         'alert_pin_ttl_s': float(a['alert_pin_ttl_s'])}]))
     return actions
 
 
@@ -63,6 +74,21 @@ def generate_launch_description():
         DeclareLaunchArgument('static_doppler', default_value=str(REAL_B2_STATIC_DOPPLER),
                               description='m/s: drop points slower than this after removing '
                                           "the B2's own motion (static clutter); 0 = off"),
+        DeclareLaunchArgument('new_track_min_points', default_value='',
+                              description='radar points (over 4 frames) needed to start a '
+                                          'person track; empty = tuning file (10). Lower '
+                                          'detects sooner but splits one person into more IDs'),
+        DeclareLaunchArgument('ghost_filter', default_value='true',
+                              description='do not confirm weaker tracks behind or beside a '
+                                          'confirmed person (wall reflections, angle ghosts)'),
+        DeclareLaunchArgument('min_points_per_m', default_value='',
+                              description='extra points a cluster needs per metre beyond '
+                                          'min_points_r0 (weak far ghosts); empty = tuning file'),
+        DeclareLaunchArgument('min_points_r0', default_value='',
+                              description='m, where min_points_per_m starts; empty = 2.0'),
+        DeclareLaunchArgument('alert_pin_ttl_s', default_value='30.0',
+                              description='s: saved-alert pins leave the Live B2 map after this '
+                                          '(the event table keeps them); 0 = keep all'),
         DeclareLaunchArgument('panel', default_value='true'),
         DeclareLaunchArgument('operator', default_value='operator'),
         DeclareLaunchArgument('db_dsn', default_value=DEFAULT_DSN),

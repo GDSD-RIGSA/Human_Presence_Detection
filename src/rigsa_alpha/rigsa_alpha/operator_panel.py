@@ -58,8 +58,11 @@ def _outside_park(pose, anchor):
 
 
 class OperatorPanel(QWidget):
-    def __init__(self, node, store, operator, *, real_b2=False, continuous=False):
+    def __init__(self, node, store, operator, *, real_b2=False, continuous=False, pin_ttl_s=0.0):
         super().__init__()
+        # > 0: saved-alert pins older than this many seconds leave the map (the table keeps them;
+        # the selected event keeps its pin)
+        self.pin_ttl_s = float(pin_ttl_s)
         self.node = node
         self.store = store
         self.operator = operator
@@ -689,12 +692,17 @@ class OperatorPanel(QWidget):
         if epoch is None:
             return
         pins = []
+        selected_id = selected_row[0] if selected_row else None
+        oldest = time.time() - self.pin_ttl_s if self.pin_ttl_s > 0 else None
         for row in self.history_rows:
             row_id, _, event, _, detected, _, _, _, rx, ry, yaw, px, py = row
             if isinstance(detected, str):
                 detected = datetime.fromisoformat(detected)
-            if round(detected.timestamp() * 1e9) >= epoch:
-                pins.append((row_id, event, rx, ry, yaw, px, py))
+            if round(detected.timestamp() * 1e9) < epoch:
+                continue
+            if oldest is not None and detected.timestamp() < oldest and row_id != selected_id:
+                continue      # expired from the map; still in the table
+            pins.append((row_id, event, rx, ry, yaw, px, py))
         self.route_plot.events = tuple(pins)
         self.route_plot.selected_event = selected_row[0] if selected_row else None
         self.route_plot.update()
@@ -819,6 +827,11 @@ class OperatorPanel(QWidget):
             self.last_reload = now
             self.refresh_footer()
             self.reload_table()
+        if self.pin_ttl_s > 0 and now - getattr(self, 'last_pin_expiry', 0.0) >= 1.0:
+            self.last_pin_expiry = now
+            row = self.selected_history_row()
+            self.refresh_route_events(self.history_rows[row] if row is not None
+                                      and row < len(self.history_rows) else None)
 
 
 def main():
@@ -829,12 +842,14 @@ def main():
     node.declare_parameter('operator', 'operator')
     node.declare_parameter('real_b2', False)
     node.declare_parameter('continuous_detection', False)
+    node.declare_parameter('alert_pin_ttl_s', 0.0)
     p = node.get_parameter
     store = EventStore(p('db_dsn').value, p('sqlite_path').value, fallback=True, create=False)
     app = QApplication(sys.argv)
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     panel = OperatorPanel(node, store, p('operator').value, real_b2=p('real_b2').value,
-                          continuous=p('continuous_detection').value)
+                          continuous=p('continuous_detection').value,
+                          pin_ttl_s=p('alert_pin_ttl_s').value)
     listener = TransformListener(panel.tf_buffer, node)
     panel.show()
     timer = QTimer()

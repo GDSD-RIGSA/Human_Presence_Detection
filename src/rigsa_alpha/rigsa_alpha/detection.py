@@ -49,6 +49,13 @@ COAST_S = 0.5
 MAX_SPEED = 2.0             # m/s, cap on a track's velocity estimate
 # predict pos + vel*dt only for gaps shorter than this; longer gaps use the last pos
 PREDICT_S = 1.0
+# ghost_filter: a new track is not confirmed as a person when it looks like a radar ghost of a
+# confirmed one and is weaker (fewer points than ghost_ratio x the person's):
+GHOST_BEARING_DEG = 15.0   # behind: within this bearing of the person (seen from the radar)
+GHOST_BEHIND_M = 0.5       # ... and this much farther (a reflection off a wall behind them)
+GHOST_RANGE_M = 0.6        # beside: within this range of the person ...
+GHOST_SEP_DEG = 10.0       # ... and at least this far round (angle ghost: sidelobe, 2nd peak)
+GHOST_SAME_M = 0.8         # on top: closer than this (or absorb_m) to a confirmed person
 # intensity (dB) and radial velocity (m/s) columns of an (N, 5) point array
 I_COL, V_COL = 3, 4
 # Real radar points are sparser and jumpier than simulated ones (clutter removal, ~15 deg
@@ -137,7 +144,8 @@ class Detector:
                  reacquire_m=REACQUIRE_M, eps=EPS, max_range=0.0, snr_db=0.0, snr_db_per_m=0.0,
                  min_points_per_m=0.0, min_points_r0=2.0, doppler_k=0.0, tracker='greedy',
                  kf_accel=1.5, kf_meas=0.3, gate_chi2=9.21, absorb_m=0.0, static_hold_s=0.0,
-                 static_speed=0.6, static_radius=1.5, new_track_min_points=0, static_doppler=0.0):
+                 static_speed=0.6, static_radius=1.5, new_track_min_points=0, static_doppler=0.0,
+                 height_band=True, ghost_filter=False, ghost_ratio=1.0):
         """
         Keyword arguments override the tuning above.
 
@@ -156,6 +164,12 @@ class Detector:
             static_hold_s, static_speed, static_radius)
         self.new_track_min_points = new_track_min_points
         self.static_doppler = static_doppler
+        # False: no Z_MIN..Z_MAX cut. A planar radar (every point at the radar's own height) gains
+        # nothing from it, and on the real B2 the odometry z drifts (-0.3 m seen), which put every
+        # point below Z_MIN and silently switched detection off.
+        self.height_band = height_band
+        self.ghost_filter, self.ghost_ratio = ghost_filter, ghost_ratio
+        self.ghosts_blocked = 0
         self.frames = deque(maxlen=ACCUM_FRAMES)
         self.tracks = []
         self.lost = []           # recently lost confirmed tracks (for re-acquisition)
@@ -171,8 +185,8 @@ class Detector:
         """
         if len(pts) == 0:
             return pts
-        keep = (pts[:, 2] > Z_MIN) & (pts[:, 2] < Z_MAX)
-        pts = pts[keep]
+        if self.height_band:
+            pts = pts[(pts[:, 2] > Z_MIN) & (pts[:, 2] < Z_MAX)]
         if self.mask is not None:
             pts = pts[~self.mask.is_background(pts[:, :2])]
         if sensor_xy is not None and len(pts) and (self.max_range > 0 or self.snr_db > 0):
@@ -273,8 +287,17 @@ class Detector:
         self.lost = [(tr, tl) for tr, tl in self.lost if t - tl < self.reacquire_s]
 
         confirmed = []
-        for tr in self.tracks:
+        # strongest first: when a person and their echoes become ready in the same update (at
+        # start-up, or when they appear together), the person is confirmed before the weaker
+        # echoes are checked against them by the ghost filter
+        order = (sorted(self.tracks, key=lambda tr: -tr.n_points) if self.ghost_filter
+                 else self.tracks)
+        for tr in order:
             if not tr.confirmed and sum(tr.hits) >= CONFIRM_HITS:
+                if self.ghost_filter and sensor_xy is not None and self.is_ghost(tr, sensor_xy):
+                    self.ghosts_blocked += 1
+                    tr.hits.clear()          # start over: it must earn confirmation again
+                    continue
                 tr.confirmed = True
                 old = self.reacquire(tr, t)
                 # same person seen again after a short gap: keep ID, no new alert
@@ -288,6 +311,33 @@ class Detector:
                 self.next_event += 1
                 confirmed.append(tr)
         return confirmed
+
+    def is_ghost(self, tr, sensor_xy):
+        """
+        True when unconfirmed track tr looks like a radar ghost of a confirmed, stronger person.
+
+        Indoors a walking person also shows up farther away at about the same bearing (their echo
+        bounced off a wall) and at about the same range at another bearing (angle sidelobes). Seen
+        on the real B2 with the person walking toward it: one real track plus up to 5 such tracks.
+        """
+        sxy = np.asarray(sensor_xy, dtype=float)[:2]
+        dc = tr.pos - sxy
+        rc, bc = math.hypot(*dc), math.degrees(math.atan2(dc[1], dc[0]))
+        for o in self.tracks:
+            if o is tr or not o.confirmed:
+                continue
+            if np.linalg.norm(tr.pos - o.pos) < max(self.absorb_m, GHOST_SAME_M):
+                return True              # on top of a confirmed person: the same one, twice
+            if tr.n_points >= self.ghost_ratio * max(o.n_points, 1):
+                continue                 # as strong as the person: may be a second person
+            do = o.pos - sxy
+            ro, bo = math.hypot(*do), math.degrees(math.atan2(do[1], do[0]))
+            db = abs((bc - bo + 180.0) % 360.0 - 180.0)
+            if db <= GHOST_BEARING_DEG and rc - ro >= GHOST_BEHIND_M:
+                return True
+            if abs(rc - ro) <= GHOST_RANGE_M and db >= GHOST_SEP_DEG:
+                return True
+        return False
 
     def associate_greedy(self, clusters, t):
         """

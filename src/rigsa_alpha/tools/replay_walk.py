@@ -80,6 +80,9 @@ def field_params(params_yaml=PARAMS_YAML):
     params = dict(REAL_RADAR_TRACKING)
     params.update(load_params(params_yaml))
     params['static_doppler'] = REAL_B2_STATIC_DOPPLER
+    params['height_band'] = False      # as real_b2.launch.py
+    params['ghost_filter'] = True      # as real_b2.launch.py
+    params['ghost_ratio'] = 2.0
     return params
 
 
@@ -456,6 +459,24 @@ def render_svg(rec, run, title, marks=()):
     return '\n'.join([*parts, '</g></svg>']) + '\n'
 
 
+def set_mount(rec, text):
+    """Replace the recording's static base_link -> radar_link with "x y z yaw pitch roll"."""
+    from b2_radar.common import RADAR_FRAME, make_tf
+    from builtin_interfaces.msg import Time as TimeMsg
+    try:
+        x, y, z, yaw, pitch, roll = (float(v) for v in text.split())
+    except ValueError:
+        raise SystemExit('--mount needs 6 numbers: x y z yaw pitch roll')
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    quat = (sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy)   # x, y, z, w (ZYX)
+    rec.buffer.set_transform_static(
+        make_tf(TimeMsg(), 'base_link', RADAR_FRAME, (x, y, z), quat), 'mount override')
+    print(f'   mount override: base_link -> {RADAR_FRAME} = {text}')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -465,6 +486,9 @@ def main():
     ap.add_argument('--set', action='append', default=[], metavar='KEY=VALUE')
     ap.add_argument('--sweep', action='append', default=[], metavar='KEY=V1,V2')
     ap.add_argument('--pose-offset', type=float, default=0.0, metavar='S')
+    ap.add_argument('--mount', metavar='"X Y Z YAW PITCH ROLL"',
+                    help='replace the recorded base_link -> radar_link (metres, radians; the '
+                         'RADAR_MOUNT order of run_remote_b2.sh)')
     ap.add_argument('--expect', type=int, help='people who walked in each recording')
     ap.add_argument('--csv')
     ap.add_argument('--svg')
@@ -478,6 +502,8 @@ def main():
     rows = []
     for bag in a.bags:
         rec = Recording(bag, a.topic)
+        if a.mount:
+            set_mount(rec, a.mount)
         truth = load_truth(a.truth or os.path.join(bag, 'truth.yaml'))
         marks = sorted(rec.marks + truth['marks'])
         expect = a.expect if a.expect is not None else truth['people']

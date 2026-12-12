@@ -38,8 +38,16 @@ class EventLogger(Node):
         self.create_timer(1.0, self.publish_status)
 
     def log(self, lines):
+        # One call site per severity: rclpy raises "Logger severity cannot be changed between
+        # calls" when the same line logs at different levels, which killed the logger.
+        logger = self.get_logger()
         for level, text in lines:
-            getattr(self.get_logger(), level)(text)
+            if level == 'error':
+                logger.error(text)
+            elif level in ('warn', 'warning'):
+                logger.warn(text)
+            else:
+                logger.info(text)
 
     def on_alert(self, msg):
         try:

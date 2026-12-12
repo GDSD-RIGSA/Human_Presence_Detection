@@ -197,7 +197,7 @@ CYCLONEDDS_URI="file://$LO_XML" "$BRIDGE" -c "$RT/bridge.json5" > "$LOG_DIR/remo
 started bridge $!
 ( bridge_env && exec python3 -m b2_radar.b2_live_pose tap --ros-args -p max_rate_hz:="$POSE_RATE_HZ.0" ) > "$RT/pose.fifo" 2> "$LOG_DIR/remote_b2_tap.log" &
 started tap $!
-( operator_env && exec python3 -m b2_radar.b2_live_pose relay ) < "$RT/pose.fifo" > "$LOG_DIR/remote_b2_relay.log" 2>&1 &
+( operator_env && exec python3 -m b2_radar.b2_live_pose relay --ros-args -p zero_z:=true ) < "$RT/pose.fifo" > "$LOG_DIR/remote_b2_relay.log" 2>&1 &
 started relay $!
 stamp_opt=(); [ "$RADAR_KEEP_STAMP" = 1 ] && stamp_opt=(--keep-stamp)
 ( operator_env && exec python3 -m b2_radar.cloud_relay --from-domain "$BRIDGE_DOMAIN" \

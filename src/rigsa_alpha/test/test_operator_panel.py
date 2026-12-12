@@ -477,6 +477,34 @@ def test_real_b2_pins_saved_events_on_the_live_map_without_a_route(qapp, store, 
         live.close()
 
 
+def test_real_b2_alert_pins_leave_the_map_after_their_ttl_but_the_selected_one_stays(
+        qapp, store, monkeypatch):
+    # Arrange: two saved alerts at T0, pins kept for 30 s
+    monkeypatch.setattr(QApplication, 'beep', staticmethod(lambda: None))
+    node = SimpleNamespace(
+        create_publisher=lambda *a, **k: SimpleNamespace(publish=lambda m: None),
+        create_subscription=lambda *a, **k: None,
+        get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=100)))
+    live = OperatorPanel(node, store, 'alice', real_b2=True, pin_ttl_s=30.0)
+    try:
+        run = store.start_run('real_b2')
+        store.add_alert(run, db_alert(1))
+        store.add_alert(run, db_alert(2, track='P2'))
+        monkeypatch.setattr(operator_panel.time, 'time', lambda: T0.timestamp() + 10.0)
+        live.reload_table()
+        assert {e for _, e, *_ in live.route_plot.events} == {1, 2}
+        # Act: a minute later, with the first table row selected
+        monkeypatch.setattr(operator_panel.time, 'time', lambda: T0.timestamp() + 60.0)
+        live.table.selectRow(0)
+        selected = live.history_rows[0]
+        live.refresh_route_events(selected)
+        # Assert: only the selected event keeps its pin; the table still lists both
+        assert [e for _, e, *_ in live.route_plot.events] == [selected[2]]
+        assert len(live.history_rows) == 2
+    finally:
+        live.close()
+
+
 def test_real_b2_status_names_a_missing_radar_mount_until_it_is_published(qapp, store):
     # Arrange: fresh odometry, no base_link -> radar_link (RADAR_MOUNT forgotten)
     node = SimpleNamespace(
