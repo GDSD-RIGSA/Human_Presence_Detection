@@ -3,7 +3,8 @@ import math
 from functools import lru_cache
 
 from python_qt_binding.QtCore import QLineF, QPointF, QRectF, Qt, Signal
-from python_qt_binding.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF, QTransform
+from python_qt_binding.QtGui import (QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF,
+                                     QTransform)
 from python_qt_binding.QtWidgets import QWidget
 
 from rigsa_alpha.motion_indicator import MotionIndicator
@@ -24,6 +25,9 @@ LABEL_BG = QColor(17, 29, 42, 215)
 TRACK_COLORS = ('#5aa9ff', '#5fd37f', '#b48cff', '#c6e85a', '#ff6b6b')
 FALSE_ALARM_COLOR = '#8a96a3'
 TRACK_STATE_TEXT = {'new': '', 'ack': ' · ACK', 'false_alarm': ' · FALSE ALARM'}
+GHOST_ALPHA = 0.6
+GHOST_MARGIN_PX = 6            # room around the cached picture of a ghost trail for the pen
+GHOST_MAX_PIXELS = 4_000_000   # a larger picture is not cached (a huge trail, zoomed in)
 # Label ranks: 0 always drawn; higher ranks are placed in order and skipped where they would
 # overlap a label already placed.
 KEEP, TRACK, OTHER = 0, 1, 2
@@ -132,8 +136,77 @@ class ViewTransform:
         return min(xs), max(xs), min(ys), max(ys)
 
 
+def person_color(event, state):
+    """Colour of a person's dot, path and ghost trail."""
+    return FALSE_ALARM_COLOR if state == 'false_alarm' else TRACK_COLORS[(event - 1) % 5]
+
+
+class GhostTrail:
+    """
+    The stored path of one alerted person, kept on the map after the live track is gone.
+
+    points: (x, y, t) and None where the track jumped (the line breaks there). The path is built
+    once, in world metres, and drawn once per zoom and rotation into a picture that panning only
+    moves, so a frame costs the same however many points the trail has.
+    """
+
+    def __init__(self, event, label, color, points, alert_xy):
+        self.event, self.label, self.color, self.alert_xy = event, label, color, alert_xy
+        self.path = QPainterPath()
+        for run in path_segments(points):
+            self.path.moveTo(run[0][0], run[0][1])
+            for point in run[1:]:
+                self.path.lineTo(point[0], point[1])
+        real = [p[:2] for p in points if p is not None]
+        self.start = real[0] if real else None
+        self.end = real[-1] if real else None
+        xy = real + ([tuple(alert_xy)] if alert_xy is not None else [])
+        self.bounds = ((min(x for x, _ in xy), max(x for x, _ in xy),
+                        min(y for _, y in xy), max(y for _, y in xy)) if xy else None)
+        self.picture = None      # (zoom and rotation key, QImage or None, its screen offset)
+
+    def pen(self):
+        color = QColor(self.color)
+        color.setAlphaF(GHOST_ALPHA)
+        pen = QPen(color, 2.5, Qt.DashLine, Qt.RoundCap, Qt.RoundJoin)
+        pen.setCosmetic(True)
+        return pen
+
+    def render(self, scale, cos, sin):
+        """
+        The dashed line drawn at this zoom and rotation: (QImage, (x, y) of its corner relative
+        to where the world origin lands on screen), or None when it would be too large.
+        """
+        key = (round(scale, 4), round(cos, 6), round(sin, 6))
+        if self.picture is not None and self.picture[0] == key:
+            return self.picture[1:] if self.picture[1] is not None else None
+        c, s = cos * scale, sin * scale
+        xmin, xmax, ymin, ymax = self.bounds
+        corners = [(c * x - s * y, -s * x - c * y) for x in (xmin, xmax) for y in (ymin, ymax)]
+        left, top = min(x for x, _ in corners), min(y for _, y in corners)
+        width = math.ceil(max(x for x, _ in corners) - left) + 2 * GHOST_MARGIN_PX
+        height = math.ceil(max(y for _, y in corners) - top) + 2 * GHOST_MARGIN_PX
+        offset = (left - GHOST_MARGIN_PX, top - GHOST_MARGIN_PX)
+        if width * height > GHOST_MAX_PIXELS:
+            self.picture = key, None, None
+            return None
+        image = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.transparent)
+        p = QPainter(image)
+        try:
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setWorldTransform(QTransform(c, -s, -s, -c, -offset[0], -offset[1]))
+            p.setPen(self.pen())
+            p.drawPath(self.path)
+        finally:
+            p.end()
+        self.picture = key, image, offset
+        return image, offset
+
+
 class RoutePlot(QWidget):
     view_changed = Signal()
+    clear_requested = Signal()
 
     def __init__(self):
         super().__init__()
@@ -148,6 +221,7 @@ class RoutePlot(QWidget):
         self.returns = ()
         self.obstacles = ()
         self.tracks = ()   # (track id, event, state, distance, path, age) from TrackPaths
+        self.ghost = None  # GhostTrail of the selected event
         self.free_drive = False
         self.follow = True
         self.center = (0.0, 0.0)
@@ -259,7 +333,34 @@ class RoutePlot(QWidget):
                 int(bool(keys & {Qt.Key_A, Qt.Key_Left}))
                 - int(bool(keys & {Qt.Key_D, Qt.Key_Right})))
 
+    def set_ghost(self, ghost):
+        """Show the ghost trail of the selected event (None clears it)."""
+        self.ghost = ghost
+        if ghost is not None and ghost.bounds is not None:
+            self.reveal(*ghost.bounds)
+        self.update()
+
+    def reveal(self, xmin, xmax, ymin, ymax):
+        """Pan and zoom out until the box is on the map; one already on it moves nothing."""
+        if not (self.free_drive or self.live):
+            return
+        view = self.view_transform()
+        corners = [view.point(x, y) for x in (xmin, xmax) for y in (ymin, ymax)]
+        if all(view.rect.contains(c) for c in corners):
+            return
+        self.follow = False
+        self.center = ((xmin + xmax) / 2, (ymin + ymax) / 2)
+        view = self.view_transform()
+        corners = [view.point(x, y) for x in (xmin, xmax) for y in (ymin, ymax)]
+        wide = max(abs(c.x() - view.origin[0]) for c in corners) or 1.0
+        high = max(abs(c.y() - view.origin[1]) for c in corners) or 1.0
+        fit = min(1.0, 0.9 * view.rect.width() / 2 / wide, 0.9 * view.rect.height() / 2 / high)
+        self.zoom = max(0.75, self.zoom * fit)
+
     def keyPressEvent(self, event):  # noqa: N802 - Qt override
+        if event.key() == Qt.Key_Escape and self.ghost is not None:
+            self.clear_requested.emit()
+            return
         if self.free_drive and event.key() in DRIVE_KEYS:
             if not event.isAutoRepeat():
                 self.keys.add(event.key())
@@ -434,6 +535,8 @@ class RoutePlot(QWidget):
             self.draw_heading(p, point(x, y), yaw + angle, '#e5f1fc')
         markers = [] if self.show_robot_view or not self.indicator.isHidden() else None
         self.draw_tracks(p, point, labels, markers)
+        if self.ghost is not None:
+            self.draw_ghost(p, view, labels, markers)
         # Selected alert last so its pin sits on top of nearby ones.
         for row_id, event, rx, ry, yaw, px, py in sorted(
                 self.events, key=lambda row: row[0] == self.selected_event):
@@ -494,8 +597,7 @@ class RoutePlot(QWidget):
         for track, event, state, distance, path, age in self.tracks:
             if not path:
                 continue
-            color = QColor(FALSE_ALARM_COLOR if state == 'false_alarm'
-                           else TRACK_COLORS[(event - 1) % len(TRACK_COLORS)])
+            color = QColor(person_color(event, state))
             if age:
                 color.setAlphaF(max(0.15, 0.6 * (1 - age / FADE_S)))
             if len(path) > 1:
@@ -514,6 +616,49 @@ class RoutePlot(QWidget):
             text = track if distance is None else f'{track} · {distance:.1f} m'
             labels.append((text + TRACK_STATE_TEXT.get(state, ''), head + QPointF(9, 16),
                            color.name(), TRACK))
+
+    def draw_ghost(self, p, view, labels, markers):
+        """Dashed, faded stored path with start, end and alert markers."""
+        ghost = self.ghost
+        color = QColor(ghost.color)
+        color.setAlphaF(GHOST_ALPHA)
+        if not ghost.path.isEmpty():
+            origin = view.point(0, 0)
+            picture = ghost.render(view.scale, view.cos, view.sin)
+            if picture is not None:
+                image, (dx, dy) = picture
+                p.drawImage(QPointF(origin.x() + dx, origin.y() + dy), image)
+            else:
+                c, s = view.cos * view.scale, view.sin * view.scale
+                p.save()
+                p.setWorldTransform(QTransform(c, -s, -s, -c, origin.x(), origin.y()), True)
+                p.setPen(ghost.pen())
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(ghost.path)
+                p.restore()
+        outline = QPen(QColor('#111d2a'), 1.5)
+        if ghost.start is not None:
+            start = view.point(*ghost.start)
+            p.setPen(QPen(color, 2))
+            p.setBrush(QColor('#111d2a'))
+            p.drawEllipse(start, 5, 5)
+            labels.append(('start', start + QPointF(8, -8), color.name(), OTHER))
+            if markers is not None:
+                markers.append(start)
+        if ghost.alert_xy is not None:
+            at = view.point(*ghost.alert_xy)
+            p.setPen(outline)
+            p.setBrush(QColor(PERSON_COLOR))
+            p.drawPolygon(QPolygonF([at + QPointF(0, -7), at + QPointF(7, 0), at + QPointF(0, 7),
+                                     at + QPointF(-7, 0)]))
+        if ghost.end is not None:
+            end = view.point(*ghost.end)
+            p.setPen(outline)
+            p.setBrush(QColor(ghost.color))
+            p.drawRect(QRectF(end.x() - 5, end.y() - 5, 10, 10))
+            labels.append((ghost.label, end + QPointF(9, 16), ghost.color, KEEP))
+            if markers is not None:
+                markers.append(end)
 
     @staticmethod
     def draw_labels(p, labels):

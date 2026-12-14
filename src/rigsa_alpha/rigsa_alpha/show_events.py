@@ -35,6 +35,8 @@ def main():
     ap.add_argument('--position', choices=POSITION_STATUSES)
     ap.add_argument('--history', type=int, metavar='ROW',
                     help='operator decisions on one alert row')
+    ap.add_argument('--path', type=int, metavar='ROW',
+                    help='stored path of one alert row: time, x, y in the map frame')
     ap.add_argument('--csv', metavar='FILE',
                     help="write the selected alerts to a CSV file ('-' = stdout)")
     args, _ = ap.parse_known_args()
@@ -57,6 +59,13 @@ def main():
                 print('%-25s %-12s %s' % (str(at)[:25], STATUS[action], operator or '-'))
             if not rows:
                 print('(no operator decisions on alert row %d)' % args.history)
+            return
+        if args.path is not None:
+            points = store.alert_path(args.path)
+            if not points:
+                print('(no stored path for alert row %d)' % args.path)
+            for p in points or ():
+                print('break' if p is None else '%.2f %.2f %.2f' % (p[2], p[0], p[1]))
             return
         run = args.run
         if run is None and not args.all_runs:

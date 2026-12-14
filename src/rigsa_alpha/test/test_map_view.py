@@ -5,6 +5,7 @@ Runs the real Qt widgets with the offscreen platform. Skipped where Qt is not in
 import math
 import os
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +16,7 @@ pytest.importorskip('python_qt_binding.QtWidgets')
 from geometry_msgs.msg import TwistStamped  # noqa: E402
 from python_qt_binding.QtCore import QPoint, QPointF, Qt  # noqa: E402
 from python_qt_binding.QtGui import QImage, QPainter  # noqa: E402
-from python_qt_binding.QtTest import QSignalSpy  # noqa: E402
+from python_qt_binding.QtTest import QSignalSpy, QTest  # noqa: E402
 from python_qt_binding.QtWidgets import QApplication, QWidget  # noqa: E402
 from rclpy.time import Time  # noqa: E402
 from rigsa_alpha.common import CLOUD_FIELDS, make_cloud, make_tf, yaw_quat  # noqa: E402
@@ -26,7 +27,7 @@ from rigsa_alpha.operator_panel import OperatorPanel  # noqa: E402
 from rigsa_alpha.robot_view import (COS_EL, SCALE, SIN_EL, STANDING_HEIGHT, WIDTH,  # noqa: E402
                                     Frame, RobotView, Sample)
 from rigsa_alpha.route_plot import (HEADING_DEADBAND, MARGIN_X, MARGIN_Y,  # noqa: E402
-                                    RoutePlot, ViewRotation, path_segments)
+                                    GhostTrail, RoutePlot, ViewRotation, path_segments)
 
 BACKGROUND = (17, 29, 42)
 GOLD = (255, 199, 107)
@@ -866,3 +867,116 @@ def test_preview_stays_visible_when_a_track_label_reaches_into_the_top_right_cor
     plot.grab()
     assert view.isVisible() and view.geometry().top() > first.top()
     assert not view.geometry().intersects(plot.indicator.geometry())
+
+
+# ------------------------------------------------------------------------------ ghost trails
+
+GHOST_RGB = (90, 169, 255)      # TRACK_COLORS[0]
+
+
+def ghost_with_break():
+    points = [(-3.0, 3.0, 0.0), (-1.0, 3.0, 1.0), None, (5.0, 3.0, 2.0), (7.0, 3.0, 3.0)]
+    return GhostTrail(1, 'P1 · #1 · 12:00:00', '#5aa9ff', points, (-1.0, 3.0))
+
+
+def test_a_ghost_trail_is_dashed_breaks_at_a_jump_and_marks_start_end_and_alert(plot):
+    # Arrange
+    plot.set_ghost(ghost_with_break())
+    image = plot.grab().toImage()
+    row = [pixel(image, at(plot, -3.0 + 0.05 * k, 3.0)) for k in range(21)]
+    # Assert: the line is there but dashed, so some pixels along it are still background
+    assert any(close(c, GHOST_RGB, 70) for c in row)
+    assert any(close(c, BACKGROUND, 12) for c in row)
+    # the break: nothing is drawn between the two runs
+    gap = [pixel(image, at(plot, x, 3.0)) for x in (1.5, 2.0, 2.5, 3.0)]
+    assert all(close(c, BACKGROUND, 12) for c in gap)
+    # start ring, end square and the alert diamond (pink) are drawn
+    assert drawn(image, at(plot, -3.0, 3.0) + QPointF(5, 0), GHOST_RGB, 70)    # the ring
+    assert drawn(image, at(plot, 7.0, 3.0), GHOST_RGB, 40)
+    assert drawn(image, at(plot, -1.0, 3.0), PINK, 40)
+
+
+@pytest.mark.parametrize('turns', [3, -5, 12])
+def test_the_ghost_trail_lands_on_the_map_whatever_the_rotation_and_after_panning(plot, turns):
+    # Arrange
+    plot.rotate_view(turns)
+    plot.set_ghost(ghost_with_break())
+    plot.grab()
+    # Act: pan (the cached picture is moved, not redrawn)
+    plot.center = (2.5, 3.5)
+    image = plot.grab().toImage()
+    # Assert: dashes lie along the first run, still in line with the end marker
+    span = [pixel(image, at(plot, -3.0 + 0.05 * k, 3.0)) for k in range(41)]
+    assert any(close(c, GHOST_RGB, 70) for c in span)
+    assert drawn(image, at(plot, 7.0, 3.0), GHOST_RGB, 40)
+
+
+def test_no_ghost_is_drawn_after_it_is_cleared(plot):
+    plot.set_ghost(ghost_with_break())
+    plot.set_ghost(None)
+    image = plot.grab().toImage()
+    assert close(pixel(image, at(plot, 6.0, 3.0)), BACKGROUND, 12)
+    assert plot.ghost is None
+
+
+def test_a_ghost_on_screen_leaves_the_view_alone_and_one_off_screen_is_brought_in(plot):
+    # Arrange: the view is at (2, 3), zoom 2, following nobody
+    # Act: a trail near the centre
+    plot.set_ghost(ghost_with_break())
+    # Assert
+    assert (plot.center, plot.zoom, plot.follow) == ((2.0, 3.0), 2.0, False)
+    # Act: a trail far away, bigger than the screen
+    far = GhostTrail(2, 'P2', '#5fd37f', [(40.0, 30.0, 0.0), (80.0, 60.0, 9.0)], (40.0, 30.0))
+    plot.set_ghost(far)
+    # Assert: centred on it, zoomed out to show all of it, no longer following the B2
+    view = plot.view_transform()
+    assert plot.center == pytest.approx((60.0, 45.0)) and not plot.follow
+    for x, y in ((40.0, 30.0), (80.0, 60.0)):
+        assert view.rect.contains(view.point(x, y))
+
+
+def test_a_ghost_on_screen_does_not_stop_the_map_following_the_b2(plot):
+    plot.follow = True
+    plot.robot = (2.0, 3.0, 0.0)
+    plot.set_ghost(ghost_with_break())
+    assert plot.follow
+
+
+def test_a_rotated_map_still_brings_a_far_ghost_into_view(plot):
+    plot.rotate_view(5)
+    far = GhostTrail(2, 'P2', '#5fd37f', [(-50.0, 20.0, 0.0), (-30.0, -20.0, 9.0)], None)
+    plot.set_ghost(far)
+    view = plot.view_transform()
+    assert all(view.rect.contains(view.point(x, y)) for x, y in ((-50.0, 20.0), (-30.0, -20.0)))
+
+
+def test_escape_on_the_map_asks_to_clear_only_while_a_ghost_is_shown(plot):
+    spy = QSignalSpy(plot.clear_requested)
+    QTest.keyClick(plot, Qt.Key_Escape)
+    assert len(spy) == 0
+    plot.set_ghost(ghost_with_break())
+    QTest.keyClick(plot, Qt.Key_Escape)
+    assert len(spy) == 1
+
+
+def test_drawing_a_2000_point_ghost_trail_takes_under_two_milliseconds(plot):
+    # Arrange: a wandering 2000-point trail across the view, with the view rotated
+    points = [(2.0 + 3.0 * math.sin(k / 150.0), 3.0 + 2.0 * math.cos(k / 90.0), float(k))
+              for k in range(2000)]
+    plot.set_ghost(GhostTrail(1, 'P1', '#5aa9ff', points, points[0][:2]))
+    plot.rotate_view(3)
+    image = QImage(800, 600, QImage.Format_ARGB32_Premultiplied)
+    view = plot.view_transform()
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.Antialiasing)
+    try:
+        plot.draw_ghost(painter, view, [], None)           # the first frame draws the picture
+        best = math.inf
+        for _ in range(5):                                  # best of five: a busy machine only
+            start = time.perf_counter()                     # slows a batch, never speeds it up
+            for _ in range(10):
+                plot.draw_ghost(painter, view, [], None)
+            best = min(best, (time.perf_counter() - start) / 10)
+    finally:
+        painter.end()
+    assert best < 0.002

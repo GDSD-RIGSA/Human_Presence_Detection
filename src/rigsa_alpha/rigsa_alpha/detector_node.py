@@ -359,6 +359,9 @@ class DetectorNode(Node):
                    y=round(float(tr.pos[1]), 2), n_points=int(tr.n_points),
                    robot_x=round(robot[0], 2), robot_y=round(robot[1], 2),
                    robot_yaw=round(robot[2], 3),
+                   # where the person walked before the alert, for the stored ghost trail
+                   trail=[[round(float(x), 2), round(float(y), 2)] for x, y in tr.trail],
+                   age_s=round(max(tr.last - tr.first, 0.0), 2),
                    time=when.strftime('%H:%M:%S'), stamp=when.isoformat(), source='radar')
         self.alert_pub.publish(String(data=json.dumps(msg)))
         self.get_logger().info('ALERT %d: person %s at %.1f m, %s (%d radar points)'

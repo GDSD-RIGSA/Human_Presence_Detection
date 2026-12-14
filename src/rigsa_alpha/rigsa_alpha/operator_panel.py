@@ -10,18 +10,19 @@ import rclpy
 from builtin_interfaces.msg import Time as TimeMsg
 from geometry_msgs.msg import TwistStamped
 from python_qt_binding.QtCore import Qt, QTimer
-from python_qt_binding.QtGui import QBrush, QColor, QFont
+from python_qt_binding.QtGui import QBrush, QColor, QFont, QKeySequence
 from nav_msgs.msg import Path
 from python_qt_binding.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFrame,
-                                         QHBoxLayout, QHeaderView, QLabel, QPushButton, QTabWidget,
-                                         QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                                         QHBoxLayout, QHeaderView, QLabel, QMessageBox,
+                                         QPushButton, QShortcut, QTabWidget, QTableWidget,
+                                         QTableWidgetItem, QVBoxLayout, QWidget)
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from rigsa_alpha.alerts_view import AlertsView
+from rigsa_alpha.alerts_view import AlertsView, ClickAgainClears
 from rigsa_alpha.common import RADAR_FRAME, quat_to_yaw, read_cloud, transform_matrix
 from rigsa_alpha.connection_tab import ConnectionTab, session_root
 from rigsa_alpha.detector_node import base_velocity_sample, cloud_clutter_removal
@@ -33,7 +34,7 @@ from rigsa_alpha.radar_plot import STALE_S, RadarPlot, radar_xy
 from rigsa_alpha.recording_tab import RecordingTab
 from rigsa_alpha.robot_view import (STALE_NS as ROBOT_STALE_NS, Frame as RobotFrame, RobotView,
                                     rotate_xy, sport_sample, tf_sample)
-from rigsa_alpha.route_plot import RoutePlot
+from rigsa_alpha.route_plot import GhostTrail, RoutePlot, person_color
 from rigsa_alpha.settings_tab import SettingsTab
 from rigsa_alpha.track_paths import TrackPaths
 
@@ -56,6 +57,8 @@ SCAN_PHASE_TEXT = {
     'stopping_scan': 'Stopping scan — robot held stationary',
     'finished': 'Route complete',
 }
+NEW_RUN_WAIT_S = 5.0                 # the event log has this long to start the requested run
+GHOST_REFRESH_S = 1.0                # a ghost trail of a person still tracked is re-read so often
 LIVE_MAX_AGE_NS = 500_000_000
 PARK_SETTLE_NS = 1_000_000_000
 LIVE_SCAN_NS = 6_000_000_000
@@ -90,6 +93,12 @@ class OperatorPanel(QWidget):
         self.track_paths = TrackPaths()
         self.last_radar = self.last_tracks = None
         self.ack_pub = node.create_publisher(String, '/alerts/ack', 10)
+        self.new_run_pub = node.create_publisher(String, '/event_log/new_run', 10)
+        self.new_run_wait = None      # (run when asked, deadline) while a run is starting
+        self.ghost_row = None         # the alert (recent_alerts columns) whose stored path shows
+        self.ghost_source = None      # 'table' (Recent events) or 'alerts' (Alerts tab)
+        self.ghost_key = self.ghost_status = None   # what is shown; a changed trail is redrawn
+        self.ghost_text = ''
         node.create_subscription(String, '/alerts', self.on_alert, 10)
         node.create_subscription(String, '/operator/status', self.on_status, 10)
         self.radar_msgs, self.radar_hz, self.radar_t = 0, 0.0, time.monotonic()
@@ -163,11 +172,13 @@ class OperatorPanel(QWidget):
         route_layout.addWidget(self.route_plot, 1)
         route_legend = QLabel(
             'Cyan: odometry trail · White arrow: B2 · Gold: time-aligned radar returns\n'
-            'Coloured dot and line: live person and the path walked · Pink: saved alert'
+            'Coloured dot and line: live person and the path walked · Pink: saved alert\n'
+            'Faded dashed line: stored trail of the selected event'
             if real_b2 else
             'Dashed: planned · Cyan: observed · Gold circle: scan stop\n'
             'White arrow: B2 now · Gold arrow: B2 at selected alert · Pink: estimated person\n'
-            'Coloured dot and line: live person and the path walked')
+            'Coloured dot and line: live person and the path walked · '
+            'Faded dashed line: stored trail of the selected event')
         route_legend.setWordWrap(True)
         self.drive_tools = QWidget()
         drive_bar = QHBoxLayout(self.drive_tools)
@@ -192,6 +203,7 @@ class OperatorPanel(QWidget):
         self.heading_up.setToolTip('Turn the map so the B2 always faces up')
         self.heading_up.toggled.connect(self.route_plot.set_heading_up)
         self.route_plot.view_changed.connect(self.sync_view_buttons)
+        self.route_plot.clear_requested.connect(lambda: self.clear_ghost())
         controls = QLabel(
             ('Move with the B2 remote only' if real_b2
              else 'Click map, hold WASD or arrows to drive') + ' · Scroll to zoom · Drag to pan')
@@ -252,7 +264,7 @@ class OperatorPanel(QWidget):
             self.settings = SettingsTab(b2_root, self.connection)
             self.views.addTab(self.settings, 'Settings')
             self.views.setCurrentWidget(self.route_page)
-        self.alerts = AlertsView(self.acknowledge_live)
+        self.alerts = AlertsView(self.acknowledge_live, self.on_alert_row_selected)
         self.views.addTab(self.alerts, 'Alerts')
         lay = QVBoxLayout()
         root.addLayout(lay, 2)
@@ -294,8 +306,16 @@ class OperatorPanel(QWidget):
         history_header = QHBoxLayout()
         latest = QPushButton('Use latest alert')
         latest.clicked.connect(lambda: self.table.clearSelection())
+        self.clear_ghost_btn = QPushButton('Clear trail')
+        self.clear_ghost_btn.setToolTip('Remove the stored trail of the selected event from the '
+                                        'map (also: click the row again, or press Esc)')
+        self.clear_ghost_btn.clicked.connect(lambda: self.clear_ghost())
+        self.clear_ghost_btn.hide()
+        self.esc_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        self.esc_shortcut.activated.connect(lambda: self.clear_ghost())
         head.setFont(QFont('Sans', 14, QFont.Bold))
         history_header.addWidget(head, 1)
+        history_header.addWidget(self.clear_ghost_btn)
         history_header.addWidget(latest)
         lay.addLayout(history_header)
         self.history_rows = ()
@@ -307,6 +327,7 @@ class OperatorPanel(QWidget):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        ClickAgainClears(self.table)
         self.table.itemSelectionChanged.connect(self.show_event_location)
         lay.addWidget(self.table, 1)
         self.event_location = QLabel('No saved detection location yet')
@@ -324,7 +345,20 @@ class OperatorPanel(QWidget):
         lay.addWidget(self.footer)
         self.db_footer = QLabel()
         self.db_footer.setWordWrap(True)
-        lay.addWidget(self.db_footer)
+        footer_row = QHBoxLayout()
+        footer_row.addWidget(self.db_footer, 1)
+        self.new_run_btn = QPushButton('New patrol run…')
+        self.new_run_btn.setToolTip('Start the next patrol run in the event log. Older runs stay '
+                                    'in the database.')
+        self.new_run_btn.clicked.connect(self.request_new_run)
+        footer_row.addWidget(self.new_run_btn, 0, Qt.AlignTop)
+        lay.addLayout(footer_row)
+        self.run_note = QLabel()
+        self.run_note.setWordWrap(True)
+        self.run_note.setTextFormat(Qt.PlainText)
+        self.run_note.setStyleSheet('color: #c62828')
+        self.run_note.hide()
+        lay.addWidget(self.run_note)
         self.show_alert()
         self.refresh_footer()
 
@@ -767,12 +801,161 @@ class OperatorPanel(QWidget):
         prior_run = self.log.get('run')
         self.log = log
         self.last_log = time.monotonic()
+        if log.get('run_error'):
+            self.new_run_wait = None
+            self.run_note.setText(log['run_error'])
+            self.run_note.show()
         if prior_run is not None and log.get('run') != prior_run:
+            self.new_run_wait = None
+            self.run_note.hide()
+            self.clear_run_view()
             self.alerts.reset(self.last_log)
             self.current = None
             self.show_alert()
         else:
             self.refresh_actions()
+
+    def clear_run_view(self):
+        """A new patrol run starts with no person trails, pins, saved events or selection."""
+        self.track_paths = TrackPaths()
+        plot = self.route_plot
+        plot.tracks = plot.events = ()
+        plot.selected_event = None
+        self.pending_history_actions.clear()
+        self.clear_ghost(refresh=False)
+        self.history_rows = ()
+        old = self.table.blockSignals(True)
+        try:
+            self.table.clearSelection()
+            self.table.setRowCount(0)
+        finally:
+            self.table.blockSignals(old)
+        self.show_event_location()
+
+    def request_new_run(self):
+        now = time.monotonic()
+        if not self.new_run_available(now):
+            return
+        if not self.confirm_new_run():
+            return
+        run = self.log.get('run')
+        self.new_run_wait = run, now + NEW_RUN_WAIT_S
+        self.run_note.hide()
+        self.new_run_pub.publish(String(data=json.dumps(dict(operator=self.operator,
+                                                             from_run=run))))
+        self.new_run_btn.setEnabled(False)
+
+    def new_run_available(self, now):
+        return (self.new_run_wait is None and now - self.last_log < STALE_S
+                and bool(self.log.get('ok')) and self.log.get('run') is not None)
+
+    def new_run_dialog(self):
+        run = self.log.get('run')
+        unhandled = self.log.get('counts', {}).get('new', 0)
+        text = f'Start patrol run {run + 1}?'
+        details = [f'Run {run} and its alerts stay in the event log database.',
+                   'Cleared from the map: live person trails and saved alert pins.',
+                   'Not reset: the obstacle map, the B2 odometry trail and the detector.']
+        if unhandled:
+            details.insert(0, f'{unhandled} alert(s) of run {run} are still unacknowledged. They '
+                              'keep their NEW status and can no longer be acknowledged here.')
+        box = QMessageBox(QMessageBox.Question, 'New patrol run', text,
+                          QMessageBox.Yes | QMessageBox.Cancel, self)
+        box.setInformativeText('\n\n'.join(details))
+        box.button(QMessageBox.Yes).setText(f'Start run {run + 1}')
+        box.setDefaultButton(QMessageBox.Cancel)
+        if unhandled:
+            box.setIcon(QMessageBox.Warning)
+        return box
+
+    def confirm_new_run(self):
+        return self.new_run_dialog().exec_() == QMessageBox.Yes
+
+    def on_alert_row_selected(self, event):
+        """A person in the Alerts tab was clicked (event None: the selection was cleared)."""
+        if event is None:
+            if self.ghost_source == 'alerts':
+                self.clear_ghost(refresh=False)
+            return
+        try:
+            row = self.store.alert_by_event(self.log.get('run'), event)
+        except Exception:
+            row = None
+        if row is None:
+            self.clear_ghost(refresh=False)    # not in the event log yet: no stored trail
+            return
+        old = self.table.blockSignals(True)
+        try:
+            self.table.clearSelection()
+        finally:
+            self.table.blockSignals(old)
+        self.select_ghost(row, 'alerts')
+        self.show_event_location()
+
+    def select_ghost(self, row, source):
+        """Show the stored trail of an alert row (recent_alerts columns) on the map."""
+        if source == 'table' and self.ghost_source == 'alerts':
+            self.alerts.clear_selection()
+        self.ghost_source = source
+        if row == self.ghost_row:
+            return
+        same = self.ghost_row is not None and self.ghost_row[0] == row[0]
+        self.ghost_row = row
+        if not same:
+            self.ghost_key = None
+        self.load_ghost()
+
+    def load_ghost(self):
+        row = self.ghost_row
+        try:
+            points = self.store.alert_path(row[0])
+        except Exception:
+            return     # database trouble: keep what is shown
+        key = (len(points), points[-1]) if points else None
+        if key is not None and key == self.ghost_key and row[7:] == self.ghost_status:
+            return
+        self.ghost_key, self.ghost_status = key, row[7:]
+        _, _, event, track, detected, _, _, status, _, _, _, px, py = row
+        if isinstance(detected, str):
+            detected = datetime.fromisoformat(detected)
+        if not points:
+            self.ghost_text = 'Trail: none stored for this event'
+            self.route_plot.set_ghost(None)
+        else:
+            real = [p for p in points if p is not None]
+            seconds = real[-1][2] - real[0][2]
+            self.ghost_text = (f'Trail: {len(real)} points over {seconds:.0f} s, shown on the map '
+                               '(click the row again or press Esc to hide)')
+            when = detected.astimezone().strftime('%H:%M:%S')
+            self.route_plot.set_ghost(GhostTrail(
+                event, f'{track} · #{event} · {when}', person_color(event, status), points,
+                None if None in (px, py) else (px, py)))
+        self.clear_ghost_btn.setVisible(self.route_plot.ghost is not None)
+        self.show_event_location()
+
+    def clear_ghost(self, refresh=True):
+        """Hide the ghost trail; with refresh the selected row is deselected too."""
+        had = self.ghost_row is not None
+        self.ghost_row = self.ghost_source = self.ghost_key = self.ghost_status = None
+        self.ghost_text = ''
+        self.route_plot.set_ghost(None)
+        self.clear_ghost_btn.hide()
+        if refresh and had:
+            self.alerts.clear_selection()
+            old = self.table.blockSignals(True)
+            try:
+                self.table.clearSelection()
+            finally:
+                self.table.blockSignals(old)
+            self.show_event_location()
+
+    def refresh_ghost(self):
+        """Re-read the trail of a person who is still being tracked; it grows after the alert."""
+        row = self.ghost_row
+        if row is None or row[1] != self.log.get('run'):
+            return
+        if any(entry[2] == row[2] for entry in self.track_paths.tracks.values()):
+            self.load_ghost()
 
     def set_alert_state(self, event, action):
         self.alerts.set_state(event, action)
@@ -884,11 +1067,15 @@ class OperatorPanel(QWidget):
 
     def show_event_location(self):
         self.refresh_actions()
+        row = self.selected_history_row()
+        if row is not None and row < len(self.history_rows):
+            self.select_ghost(self.history_rows[row], 'table')
+        elif self.ghost_source == 'table':
+            self.clear_ghost(refresh=False)
         if not self.history_rows:
             self.refresh_route_events(None)
             self.event_location.setText('No saved detection location yet')
             return
-        row = self.selected_history_row()
         selected = self.history_rows[0 if row is None else row]
         self.refresh_route_events(selected)
         _, _, event, track, _, _, _, _, rx, ry, yaw, px, py = selected
@@ -897,7 +1084,8 @@ class OperatorPanel(QWidget):
         person = f'x {px:.2f} m, y {py:.2f} m' if None not in (px, py) else 'unknown'
         self.event_location.setText(
             f'Event #{event} · {track} · saved at detection (map frame)\n'
-            f'Robot: {robot}\nEstimated person: {person}')
+            f'Robot: {robot}\nEstimated person: {person}'
+            + (f'\n{self.ghost_text}' if self.ghost_row is not None else ''))
 
     def reload_table(self):
         try:
@@ -951,6 +1139,13 @@ class OperatorPanel(QWidget):
             self.radar_hz = self.radar_msgs / (now - self.radar_t)
             self.radar_msgs, self.radar_t = 0, now
         radar = '&nbsp;&nbsp; Radar %.0f Hz' % self.radar_hz
+        wait = self.new_run_wait
+        if wait is not None and now >= wait[1]:
+            self.new_run_wait = None
+            self.run_note.setText('The event log did not start a new patrol run; run '
+                                  f'{wait[0]} continues.')
+            self.run_note.show()
+        self.new_run_btn.setEnabled(self.new_run_available(now))
         self.alerts.refresh(now)
         if self.connection is not None:
             self.connection.refresh(now)
@@ -1005,6 +1200,9 @@ class OperatorPanel(QWidget):
             self.last_reload = now
             self.refresh_footer()
             self.reload_table()
+        if now - getattr(self, 'last_ghost_read', 0.0) >= GHOST_REFRESH_S:
+            self.last_ghost_read = now
+            self.refresh_ghost()
         if self.pin_ttl_s > 0 and now - getattr(self, 'last_pin_expiry', 0.0) >= 1.0:
             self.last_pin_expiry = now
             row = self.selected_history_row()

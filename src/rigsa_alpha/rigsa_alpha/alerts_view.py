@@ -1,6 +1,6 @@
 """Live people and alert acknowledgement, separate from saved event history."""
 
-from python_qt_binding.QtCore import Qt
+from python_qt_binding.QtCore import QEvent, QObject, Qt
 from python_qt_binding.QtGui import QBrush, QColor
 from python_qt_binding.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QHBoxLayout,
                                          QHeaderView, QLabel, QPushButton, QTableWidget,
@@ -12,10 +12,33 @@ MOTION = {'static': 'Held', 'moving': 'Moving'}
 HANDLED = {'ack': 'Acknowledged', 'false_alarm': 'False alarm'}
 
 
+class ClickAgainClears(QObject):
+    """Clicking the row that is already selected clears the selection."""
+
+    def __init__(self, table):
+        super().__init__(table)
+        self.table = table
+        self.armed = False     # the press that began a click was on the selected row
+        table.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt override
+        kind = event.type()
+        if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            row = self.table.indexAt(event.pos()).row()
+            selected = self.table.selectionModel().selectedRows()
+            self.armed = row >= 0 and bool(selected) and selected[0].row() == row
+        elif kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            armed, self.armed = self.armed, False
+            if armed and self.table.indexAt(event.pos()).row() >= 0:
+                self.table.clearSelection()
+        return False
+
+
 class AlertsView(QWidget):
-    def __init__(self, acknowledge):
+    def __init__(self, acknowledge, select=None):
         super().__init__()
         self.acknowledge = acknowledge
+        self.select = select     # called with the event number (None: cleared) on a click
         self.tracks = ()
         self.track_stamp = self.tracks_received = None
         self.pending = {}
@@ -34,7 +57,8 @@ class AlertsView(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.table.itemSelectionChanged.connect(self._buttons)
+        ClickAgainClears(self.table)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
         layout.addWidget(self.table, 1)
         controls = QHBoxLayout()
         self.ack_button = QPushButton('Acknowledge selected')
@@ -133,6 +157,19 @@ class AlertsView(QWidget):
         if selection and selection[0].row() < len(self.events):
             return self.events[selection[0].row()]
         return None
+
+    def clear_selection(self):
+        self.table.blockSignals(True)
+        try:
+            self.table.clearSelection()
+        finally:
+            self.table.blockSignals(False)
+        self._buttons()
+
+    def _selection_changed(self):
+        self._buttons()
+        if self.select is not None:
+            self.select(self._selected())
 
     def _buttons(self):
         selected = self._selected()

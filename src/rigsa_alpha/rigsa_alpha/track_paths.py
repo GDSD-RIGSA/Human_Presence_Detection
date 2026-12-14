@@ -62,3 +62,83 @@ def _jumps(previous, head, dt):
     """True when a track went from previous to head faster than a person walks or farther."""
     step = math.dist(previous, head)
     return step > JUMP_M or (step > JUMP_MIN_STEP_M and step > JUMP_SPEED_MPS * max(dt, 1e-3))
+
+
+# Paths stored with an alert (PathRecorder): a point is kept when the person moved STORE_STEP_M
+# from the last one, or STORE_STEP_S later and at least STORE_MIN_M away (a person standing still
+# adds nothing; the stored path still ends at the latest report).
+STORE_STEP_M, STORE_STEP_S, STORE_MIN_M = 0.2, 0.5, 0.05
+STORE_MAX_POINTS = 2000
+STORE_KEEP_S = 600.0     # a recorder is dropped this long after its person was last reported
+
+
+class PathRecorder:
+    """
+    The decimated path of each alerted person, for the event store.
+
+    A person is followed from their alert (begin) while /tracks keeps reporting them (update); the
+    path breaks (None) where the track jumped, by the rule of the live map. take_dirty gives the
+    paths that changed, to be stored in one batch.
+    """
+
+    def __init__(self):
+        self.people = {}      # event -> [points, latest (x, y, t), changed]
+        self.stamp = 0.0
+
+    def clear(self):
+        self.people.clear()
+
+    def begin(self, event, x, y, t, trail=(), age_s=0.0):
+        """
+        Start following a person at their alert: position (x, y) at time t. trail is where the
+        track had been, oldest first, spread over the age_s seconds before t.
+        """
+        if event in self.people:
+            return
+        points = deque(maxlen=STORE_MAX_POINTS)
+        step = age_s / len(trail) if trail else 0.0
+        for k, (tx, ty) in enumerate(trail):
+            points.append((tx, ty, t - step * (len(trail) - k)))
+        self.people[event] = [points, None, True]
+        self.stamp = max(self.stamp, t)
+        self.update([(event, x, y)], t)
+
+    def update(self, rows, t):
+        """rows: (event, x, y) in the map frame reported at time t; unknown events are ignored."""
+        self.stamp = max(self.stamp, t)
+        for event, x, y in rows:
+            entry = self.people.get(event)
+            if entry is None:
+                continue
+            points, latest = entry[0], entry[1]
+            if latest is None and points:
+                latest = points[-1]
+            head = (x, y, t)
+            entry[1], entry[2] = head, True
+            if latest is not None and _jumps(latest[:2], head[:2], t - latest[2]):
+                points.append(None)
+                points.append(head)
+            elif not points:
+                points.append(head)
+            else:
+                step, dt = math.dist(points[-1][:2], head[:2]), t - points[-1][2]
+                if step >= STORE_STEP_M or (dt >= STORE_STEP_S and step >= STORE_MIN_M):
+                    points.append(head)
+
+    def take_dirty(self):
+        """event -> points (x, y, t) and None, for each person reported since the last call."""
+        out = {}
+        for event, entry in self.people.items():
+            if not entry[2]:
+                continue
+            entry[2] = False
+            points, head = entry[0], entry[1]
+            end = () if head is None or points[-1] == head else (head,)
+            out[event] = (*points, *end)
+        return out
+
+    def prune(self):
+        """Forget the people not reported for STORE_KEEP_S (their paths were taken already)."""
+        for event in [e for e, (points, head, _) in self.people.items()
+                      if head is not None and self.stamp - head[2] > STORE_KEEP_S]:
+            del self.people[event]

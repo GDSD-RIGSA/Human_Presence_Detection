@@ -15,6 +15,7 @@ from builtin_interfaces.msg import Time  # noqa: E402
 from rigsa_alpha.detector_node import DetectorNode  # noqa: E402
 from rigsa_alpha.evaluator_node import FALSE_M, Evaluator  # noqa: E402
 from rigsa_alpha.event_logger_node import EventLogger  # noqa: E402
+from rigsa_alpha.track_paths import PathRecorder  # noqa: E402
 
 
 class FakeLogger:
@@ -54,7 +55,8 @@ class FakeDetectorNode:
 
 
 def track(x, y, event=1, tid=3, n_points=12):
-    return SimpleNamespace(pos=(x, y), event=event, id=tid, n_points=n_points)
+    return SimpleNamespace(pos=(x, y), event=event, id=tid, n_points=n_points,
+                           trail=[(x - 0.5, y), (x, y)], first=98.0, last=100.5)
 
 
 def test_relative_person_straight_ahead():
@@ -121,6 +123,7 @@ def test_raise_alert_publishes_one_json_alert_with_geometry():
     assert a['bearing_deg'] == 90.0
     assert a['direction'] == '90° left'
     assert (a['x'], a['y'], a['robot_x'], a['robot_y']) == (1.0, 3.0, 1.0, 1.0)
+    assert (a['trail'], a['age_s']) == ([[0.5, 3.0], [1.0, 3.0]], 2.5)
     assert node.log.lines[0][0] == 'info'
 
 
@@ -231,6 +234,9 @@ class FakeWriter:
         self.reply = list(reply)
         self.alerts = []
         self.actions = []
+        self.new_runs = []
+        self.next_run = None
+        self.paths = {}
 
     def submit_alert(self, a):
         self.alerts.append(a)
@@ -240,18 +246,36 @@ class FakeWriter:
         self.actions.append(d)
         return self.reply
 
+    def new_run(self, source):
+        self.new_runs.append(source)
+        return self.reply, self.next_run
+
+    def submit_paths(self, paths):
+        self.paths.update(paths)
+        return []
+
 
 class FakeLoggerNode:
     log = EventLogger.log
     on_alert = EventLogger.on_alert
     on_ack = EventLogger.on_ack
+    begin_path = EventLogger.begin_path
+    on_tracks = EventLogger.on_tracks
+    on_new_run = EventLogger.on_new_run
 
     def __init__(self, reply=()):
         self.writer = FakeWriter(reply)
         self.logger = FakeLogger()
+        self.recorder = PathRecorder()
+        self.source = 'real_b2'
+        self.run_error = None
+        self.statuses = []
 
     def get_logger(self):
         return self.logger
+
+    def publish_status(self):    # the real one also queries the store
+        self.statuses.append(self.run_error)
 
 
 def test_logger_forwards_a_valid_alert_to_the_writer():
@@ -285,6 +309,46 @@ def test_logger_forwards_an_operator_action_and_rejects_bad_json():
     # Assert
     assert node.writer.actions == [dict(event=2, action='ack')]
     assert [level for level, _ in node.logger.lines] == ['error']
+
+
+def test_logger_follows_an_alerted_person_through_the_tracks_messages():
+    # Arrange: an alert at t=100 s, then /tracks reports the person walking and a stranger
+    node = FakeLoggerNode()
+    stamp = '1970-01-01T00:01:40+00:00'
+    node.on_alert(msg(dict(event=3, x=1.0, y=2.0, stamp=stamp, trail=[[0.4, 2.0]], age_s=1.0)))
+    # Act
+    node.on_tracks(msg(dict(stamp=101.0, tracks=[
+        dict(track='P1', event=3, x=1.5, y=2.0), dict(track='P9', event=8, x=7.0, y=7.0)])))
+    node.on_tracks(msg('not a tracks message'))
+    # Assert: the path starts where the track was before the alert; the stranger has none
+    paths = node.recorder.take_dirty()
+    assert list(paths) == [3]
+    assert [tuple(p) for p in paths[3]] == [(0.4, 2.0, 99.0), (1.0, 2.0, 100.0),
+                                            (1.5, 2.0, 101.0)]
+
+
+def test_logger_starts_a_new_run_for_the_operator_and_clears_the_paths():
+    # Arrange
+    node = FakeLoggerNode()
+    node.on_alert(msg(dict(event=3, x=1.0, y=2.0, stamp='1970-01-01T00:01:40+00:00')))
+    node.writer.next_run = 5
+    # Act
+    node.on_new_run(msg(dict(operator='alice')))
+    # Assert: the writer opened the run for the same source; the old path is not followed
+    assert node.writer.new_runs == ['real_b2']
+    assert node.recorder.take_dirty() == {}
+    assert node.statuses == [None] and node.run_error is None
+
+
+def test_logger_reports_a_refused_new_run_once():
+    # Arrange: the writer refuses (database down)
+    node = FakeLoggerNode(reply=[('error', 'New patrol run refused: unreachable')])
+    # Act
+    node.on_new_run(msg('{}'))
+    # Assert
+    assert node.statuses == ['New patrol run refused: unreachable']
+    assert node.run_error is None
+    assert node.logger.lines == [('error', 'New patrol run refused: unreachable')]
 
 
 def test_logger_logs_the_writers_messages_at_their_level():

@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import datetime
 
 import rclpy
 from rclpy.node import Node
@@ -7,6 +8,7 @@ from std_msgs.msg import String
 
 from rigsa_alpha.common import spin
 from rigsa_alpha.event_store import DEFAULT_DSN, DEFAULT_SQLITE, BufferedWriter, EventStore
+from rigsa_alpha.track_paths import PathRecorder
 
 UNSAVED_PATH = os.path.expanduser('~/.ros/rigsa_unsaved_events.jsonl')
 
@@ -28,12 +30,17 @@ class EventLogger(Node):
         else:
             self.get_logger().warn('PostgreSQL not reachable (%s). Event log falls back to '
                                    'SQLite %s' % (self.store.error, self.store.where))
-        self.run_id = self.store.start_run(p('source').value)
-        self.get_logger().info('Patrol run %d started' % self.run_id)
-        self.writer = BufferedWriter(self.store, self.run_id, max_pending=p('max_pending').value,
+        self.source = p('source').value
+        run_id = self.store.start_run(self.source)
+        self.get_logger().info('Patrol run %d started' % run_id)
+        self.writer = BufferedWriter(self.store, run_id, max_pending=p('max_pending').value,
                                      retry_s=p('retry_s').value)
+        self.recorder = PathRecorder()
+        self.run_error = None
         self.create_subscription(String, '/alerts', self.on_alert, 10)
         self.create_subscription(String, '/alerts/ack', self.on_ack, 10)
+        self.create_subscription(String, '/tracks', self.on_tracks, 10)
+        self.create_subscription(String, '/event_log/new_run', self.on_new_run, 10)
         self.status_pub = self.create_publisher(String, '/event_log/status', 10)
         self.create_timer(1.0, self.publish_status)
 
@@ -56,6 +63,35 @@ class EventLogger(Node):
             self.get_logger().error('Rejected alert: not JSON (%s)' % e)
             return
         self.log(self.writer.submit_alert(a))
+        self.begin_path(a)
+
+    def begin_path(self, a):
+        # The person's path is stored from their alert on; the alert carries where they were.
+        try:
+            self.recorder.begin(int(a['event']), float(a['x']), float(a['y']),
+                                datetime.fromisoformat(a['stamp']).timestamp(),
+                                [(float(x), float(y)) for x, y in a.get('trail', ())],
+                                float(a.get('age_s', 0.0)))
+        except (KeyError, TypeError, ValueError):
+            pass     # an alert without a position or time has no path to follow
+
+    def on_tracks(self, msg):
+        try:
+            data = json.loads(msg.data)
+            self.recorder.update([(int(t['event']), float(t['x']), float(t['y']))
+                                  for t in data['tracks'] if t.get('event') is not None],
+                                 float(data['stamp']))
+        except (KeyError, TypeError, ValueError):
+            pass     # not a /tracks message this logger can use
+
+    def on_new_run(self, msg):
+        logs, run = self.writer.new_run(self.source)
+        self.log(logs)
+        self.run_error = None if run is not None else logs[-1][1]
+        if run is not None:
+            self.recorder.clear()
+        self.publish_status()
+        self.run_error = None     # the refusal is reported once
 
     def on_ack(self, msg):
         try:
@@ -66,23 +102,27 @@ class EventLogger(Node):
         self.log(self.writer.submit_action(d))
 
     def publish_status(self):
-        self.log(self.writer.flush())
+        w = self.writer
+        self.log(w.flush())
+        self.log(w.submit_paths(self.recorder.take_dirty()))
+        self.recorder.prune()
         counts = {}
-        if self.writer.db_ok:
+        if w.db_ok:
             try:
-                counts = self.store.counts(self.run_id)
+                counts = self.store.counts(w.run_id)
             except Exception as e:
                 self.get_logger().warn('Event log status query failed: %s' % e,
                                        throttle_duration_sec=10.0)
-        w = self.writer
         self.status_pub.publish(String(data=json.dumps(dict(
-            backend=self.store.backend, where=self.store.where, ok=w.db_ok, run=self.run_id,
+            backend=self.store.backend, where=self.store.where, ok=w.db_ok, run=w.run_id,
             counts=counts, pending=len(w.pending), stored=w.stored, rejected=w.rejected,
-            dropped=w.dropped, error=w.last_error))))
+            dropped=w.dropped, error=w.last_error, run_error=self.run_error))))
 
     def close(self):
         try:
             self.log(self.writer.flush(force=True))
+            self.log(self.writer.submit_paths(self.recorder.take_dirty()))
+            self.log(self.writer.flush_paths(force=True))
         except Exception:
             pass
         n = self.writer.dump_pending(UNSAVED_PATH)
@@ -90,7 +130,7 @@ class EventLogger(Node):
             print('[event_logger] %d event(s) never reached the database; saved to %s'
                   % (n, UNSAVED_PATH), flush=True)
         try:
-            self.store.end_run(self.run_id)
+            self.store.end_run(self.writer.run_id)
         except Exception:
             pass
         self.store.close()

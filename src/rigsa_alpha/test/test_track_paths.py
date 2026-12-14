@@ -1,7 +1,8 @@
 """Live person paths for the operator map (no ROS or Qt needed)."""
 import pytest
 
-from rigsa_alpha.track_paths import FADE_S, MIN_STEP_M, TrackPaths
+from rigsa_alpha.track_paths import (FADE_S, MIN_STEP_M, STORE_KEEP_S, STORE_MAX_POINTS,
+                                     PathRecorder, TrackPaths)
 
 STALE_S = 3.0
 
@@ -100,3 +101,80 @@ def test_stale_track_messages_mark_every_person_lost():
     [row] = paths.snapshot(t + STALE_S + 0.5, STALE_S)
     # Assert: kept as a fading path, not drawn as a live person
     assert row[5] > 0
+
+
+# ------------------------------------------------------------- PathRecorder (stored paths)
+
+def record(recorder, xs, t0, event=1, dt=0.1, y=0.0):
+    for k, x in enumerate(xs):
+        recorder.update([(event, x, y)], t0 + k * dt)
+    return t0 + (len(xs) - 1) * dt
+
+
+def test_recorded_path_is_decimated_and_ends_at_the_latest_report():
+    # Arrange: a person is alerted at x=0 and walks 2 m at 1 m/s, reported at 10 Hz
+    rec = PathRecorder()
+    rec.begin(1, 0.0, 0.0, 100.0)
+    # Act
+    t = record(rec, [0.1 * k for k in range(1, 21)], 100.0)
+    # Assert: about one point per 0.2 m instead of one per report, and the last report is kept
+    points = rec.take_dirty()[1]
+    assert 8 <= len(points) <= 12
+    assert (points[0][:2], points[-1][:2]) == ((0.0, 0.0), pytest.approx((2.0, 0.0)))
+    assert points[-1][2] == pytest.approx(t)
+
+
+def test_standing_still_adds_no_points_but_the_end_time_moves_on():
+    # Arrange
+    rec = PathRecorder()
+    rec.begin(1, 1.0, 0.0, 100.0)
+    # Act: 30 s of jitter under 5 cm
+    record(rec, [1.0 + 0.01 * (k % 3) for k in range(300)], 100.0)
+    # Assert: the path is the start plus the final report, which says when the person was last seen
+    points = rec.take_dirty()[1]
+    assert len(points) == 2 and points[-1][2] == pytest.approx(129.9)
+
+
+def test_the_recorded_path_breaks_where_the_track_jumped():
+    # Arrange
+    rec = PathRecorder()
+    rec.begin(1, 0.0, 0.0, 100.0)
+    # Act: 0.1 s later the ID is 4 m away (another person took the track)
+    rec.update([(1, 4.0, 0.0)], 100.1)
+    rec.update([(1, 4.3, 0.0)], 100.2)
+    # Assert
+    points = rec.take_dirty()[1]
+    assert points[1] is None and [p[:2] for p in points if p] == [(0.0, 0.0), (4.0, 0.0),
+                                                                  (4.3, 0.0)]
+
+
+def test_only_alerted_people_are_recorded_and_only_changed_paths_are_taken():
+    # Arrange
+    rec = PathRecorder()
+    rec.begin(1, 0.0, 0.0, 100.0)
+    # Act
+    rec.update([(1, 0.5, 0.0), (2, 3.0, 3.0)], 100.5)
+    first = rec.take_dirty()
+    again = rec.take_dirty()
+    # Assert: the stranger has no path; nothing is rewritten until the person is reported again
+    assert list(first) == [1] and again == {}
+    rec.update([(1, 0.9, 0.0)], 101.0)
+    assert list(rec.take_dirty()) == [1]
+
+
+def test_recorded_path_keeps_the_newest_points_beyond_the_cap_and_forgets_old_people():
+    # Arrange
+    rec = PathRecorder()
+    rec.begin(1, 0.0, 0.0, 0.0)
+    # Act: far more 1 m steps than the cap
+    record(rec, [float(k) for k in range(1, STORE_MAX_POINTS + 50)], 1.0, dt=1.0)
+    points = rec.take_dirty()[1]
+    # Assert
+    assert len(points) == STORE_MAX_POINTS
+    assert points[-1][0] == STORE_MAX_POINTS + 49
+    # Act: much later someone else is reported
+    rec.begin(2, 0.0, 0.0, STORE_KEEP_S + 10_000.0)
+    rec.prune()
+    # Assert: person 1 is forgotten, and a late report of them starts nothing new
+    rec.update([(1, 1.0, 1.0)], STORE_KEEP_S + 10_001.0)
+    assert list(rec.take_dirty()) == [2]

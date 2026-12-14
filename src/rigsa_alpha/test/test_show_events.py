@@ -233,3 +233,24 @@ def test_detected_at_values_are_stored_as_iso_strings(db):
     assert [r['track_id'] for r in rows] == ['P1', 'P2', 'P3']
     assert datetime.fromisoformat(rows[0]['detected_at']) == datetime.fromisoformat(T0)
     assert os.path.basename(db[0]) == 'events.db'
+
+
+def test_path_prints_the_stored_trail_of_one_alert(db, capsys, monkeypatch):
+    # Arrange: alert row 2 (the first alert of the latest run) has a stored path with a break
+    store = EventStore(NO_PG, db[0], create=False)
+    store.set_path(db[1], 1, [(1.0, 2.0, 100.0), (1.5, 2.0, 101.0), None, (8.0, 8.0, 105.0)])
+    store.close()
+    monkeypatch.setattr(sys, 'argv', ['show_events', '--dsn', NO_PG, '--sqlite', db[0],
+                                      '--path', '2'])
+    # Act
+    show_events.main()
+    # Assert
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1:] == ['100.00 1.00 2.00', '101.00 1.50 2.00', 'break', '105.00 8.00 8.00']
+
+
+def test_path_says_when_an_alert_has_none(db, capsys, monkeypatch):
+    monkeypatch.setattr(sys, 'argv', ['show_events', '--dsn', NO_PG, '--sqlite', db[0],
+                                      '--path', '3'])
+    show_events.main()
+    assert '(no stored path for alert row 3)' in capsys.readouterr().out

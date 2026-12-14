@@ -141,6 +141,29 @@ The panel opens on **Live B2**. Each tab answers one question:
     update the preview but height is not shown. **Stale** greys out the last
     pose after 1 s without an update. The view moves or temporarily clears
     itself if its corners are occupied. Use **3D B2** to hide or show it.
+  - *Stored trail of a person:* click a row of **Recent events** (or a person
+    in the **Alerts** tab) to see where that person walked as a faded dashed
+    line in their colour, with a ring at the start, a square at the last
+    position seen, a pink diamond at the alert and a label with ID and alert
+    time. It works after the person's track has timed out, for older events
+    and after a panel restart, because the event log stores each alerted
+    person's path (a point every 0.2 m, or every 0.5 s once the person moved
+    5 cm; at most the newest 2000 per person; updated until the track is
+    dropped). The line breaks where
+    the track jumped. The trail stays until you click another row, click the
+    same row again, press **Esc**, or press **Clear trail**. The map moves only
+    if the trail is not already on screen. Events stored before this feature
+    show *Trail: none stored*. `show_events --path ROW` prints a stored path.
+- **New patrol run…** (under the event-log line, every tab): asks for
+  confirmation, then the event log starts run N+1 (SQLite fallback and
+  PostgreSQL alike); it stays after the panel restarts. The dialog warns if run
+  N still has unacknowledged alerts: they keep their status NEW in the
+  database and are listed by `show_events --run N`. The run label, **Recent
+  events** and **Alerts** switch to the new run; the live person trails, saved
+  alert pins and any selected trail leave the map. The obstacle map, the B2
+  odometry trail and the detector are not reset. The button is off while the
+  event log is not running; if it cannot save waiting events it refuses and
+  the panel shows why.
 - **Radar** and **Recording** are as before.
 
 ### Regenerate the 3D preview model
