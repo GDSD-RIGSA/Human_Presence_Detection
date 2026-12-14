@@ -21,11 +21,18 @@ from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from rigsa_alpha.alerts_view import AlertsView
 from rigsa_alpha.common import RADAR_FRAME, quat_to_yaw, read_cloud, transform_matrix
+from rigsa_alpha.connection_tab import ConnectionTab, session_root
+from rigsa_alpha.detector_node import base_velocity_sample, cloud_clutter_removal
 from rigsa_alpha.event_store import DEFAULT_DSN, DEFAULT_SQLITE, EventStore
+from rigsa_alpha.field_recording import RADAR_TOPIC, VELOCITY_TOPIC
+from rigsa_alpha.motion_state import MotionTracker, describe
 from rigsa_alpha.obstacle_grid import ObstacleGrid
 from rigsa_alpha.radar_plot import STALE_S, RadarPlot, radar_xy
+from rigsa_alpha.recording_tab import RecordingTab
 from rigsa_alpha.route_plot import RoutePlot
+from rigsa_alpha.settings_tab import SettingsTab
 from rigsa_alpha.track_paths import TrackPaths
 
 STYLE = {
@@ -50,6 +57,7 @@ SCAN_PHASE_TEXT = {
 LIVE_MAX_AGE_NS = 500_000_000
 PARK_SETTLE_NS = 1_000_000_000
 LIVE_SCAN_NS = 6_000_000_000
+CLUTTER_MAX_AGE_NS = 1_000_000_000   # the clutter-removal tag of the last cloud counts this long
 
 
 def _outside_park(pose, anchor):
@@ -58,7 +66,8 @@ def _outside_park(pose, anchor):
 
 
 class OperatorPanel(QWidget):
-    def __init__(self, node, store, operator, *, real_b2=False, continuous=False, pin_ttl_s=0.0):
+    def __init__(self, node, store, operator, *, real_b2=False, continuous=False, pin_ttl_s=0.0,
+                 b2_root=None):
         super().__init__()
         # > 0: saved-alert pins older than this many seconds leave the map (the table keeps them;
         # the selected event keeps its pin)
@@ -95,6 +104,10 @@ class OperatorPanel(QWidget):
             self.scan_cloud_pub = node.create_publisher(PointCloud2, '/radar/points', 10)
             self.live_clouds = deque(maxlen=32)
             self.live_cloud_ns = self.live_pose_ns = 0
+            self.motion = MotionTracker()
+            self.clutter_tag, self.clutter_ns = None, 0
+            node.create_subscription(TwistStamped, VELOCITY_TOPIC, self.on_base_velocity,
+                                     qos_profile_sensor_data)
             self.park_anchor = self.capture_anchor = None
             self.park_since = self.capture_start = self.capture_end = 0
         else:
@@ -116,14 +129,17 @@ class OperatorPanel(QWidget):
         root = QHBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(18)
+        tabs = QVBoxLayout()
+        root.addLayout(tabs, 3)
         self.views = QTabWidget()
-        root.addWidget(self.views, 3)
+        tabs.addWidget(self.views, 1)
         radar_page = QWidget()
         self.views.addTab(radar_page, 'Radar')
         self.route_plot = RoutePlot()
         self.route_plot.live = real_b2
         if real_b2:
             self.route_plot.observed = deque(maxlen=4000)
+            self.route_plot.indicator.show()
         scope = QVBoxLayout(radar_page)
         title = QLabel('Radar view · live track positions')
         title.setFont(QFont('Sans', 14, QFont.Bold))
@@ -156,12 +172,30 @@ class OperatorPanel(QWidget):
         overview.clicked.connect(self.route_plot.overview)
         follow = QPushButton('Follow B2')
         follow.clicked.connect(self.route_plot.recenter)
+        self.rotate_left = QPushButton('⟲')
+        self.rotate_left.setToolTip('Rotate the map 15° counter-clockwise')
+        self.rotate_left.clicked.connect(lambda: self.route_plot.rotate_view(1))
+        self.rotate_right = QPushButton('⟳')
+        self.rotate_right.setToolTip('Rotate the map 15° clockwise')
+        self.rotate_right.clicked.connect(lambda: self.route_plot.rotate_view(-1))
+        for button in (self.rotate_left, self.rotate_right):
+            button.setFixedWidth(40)
+        self.north_up = QPushButton('North up')
+        self.north_up.setToolTip('Reset the rotation: odometry +y points up')
+        self.north_up.clicked.connect(self.route_plot.reset_north)
+        self.heading_up = QPushButton('B2 heading up')
+        self.heading_up.setCheckable(True)
+        self.heading_up.setToolTip('Turn the map so the B2 always faces up')
+        self.heading_up.toggled.connect(self.route_plot.set_heading_up)
+        self.route_plot.view_changed.connect(self.sync_view_buttons)
         controls = QLabel(
             ('Move with the B2 remote only' if real_b2
              else 'Click map, hold WASD or arrows to drive') + ' · Scroll to zoom · Drag to pan')
         controls.setWordWrap(True)
         drive_bar.addWidget(overview)
         drive_bar.addWidget(follow)
+        for button in (self.rotate_left, self.rotate_right, self.north_up, self.heading_up):
+            drive_bar.addWidget(button)
         drive_bar.addWidget(controls, 1)
         self.drive_tools.setVisible(real_b2)
         route_layout.addWidget(self.drive_tools)
@@ -188,9 +222,20 @@ class OperatorPanel(QWidget):
         scan_controls.addWidget(self.parked_button)
         scan_controls.addWidget(self.scan_status, 1)
         route_layout.addLayout(scan_controls)
+        self.recording = self.connection = self.settings = None
         if real_b2:
             self.views.addTab(self.route_page, 'Live B2')
+            self.recording = RecordingTab(node)
+            self.views.addTab(self.recording, 'Recording')
+            b2_root = session_root() if b2_root is None else b2_root
+            self.connection = ConnectionTab(b2_root, self.recording)
+            tabs.insertWidget(0, self.connection.banner)
+            self.views.addTab(self.connection, 'Connection')
+            self.settings = SettingsTab(b2_root, self.connection)
+            self.views.addTab(self.settings, 'Settings')
             self.views.setCurrentWidget(self.route_page)
+        self.alerts = AlertsView(self.acknowledge_live)
+        self.views.addTab(self.alerts, 'Alerts')
         lay = QVBoxLayout()
         root.addLayout(lay, 2)
         lay.setSpacing(14)
@@ -251,6 +296,11 @@ class OperatorPanel(QWidget):
         self.event_location.setTextFormat(Qt.PlainText)
         lay.addWidget(self.event_location)
 
+        self.radar_status = QLabel()
+        self.radar_status.setTextFormat(Qt.PlainText)
+        self.radar_status.setWordWrap(True)
+        self.radar_status.hide()
+        lay.addWidget(self.radar_status)
         self.footer = QLabel()
         self.footer.setWordWrap(True)
         lay.addWidget(self.footer)
@@ -260,21 +310,48 @@ class OperatorPanel(QWidget):
         self.show_alert()
         self.refresh_footer()
 
+    def closeEvent(self, event):  # noqa: N802 (Qt override)
+        if self.recording is not None:
+            if self.recording.busy:
+                event.ignore()
+                self.recording.request_close()
+                return
+            self.recording.shutdown()
+            self.connection.shutdown()
+            self.settings.shutdown()
+        super().closeEvent(event)
+
+    def sync_view_buttons(self):
+        """Show the plot's rotation mode on the toggle; the rotate buttons change it too."""
+        self.heading_up.blockSignals(True)
+        self.heading_up.setChecked(self.route_plot.rotation.heading_up)
+        self.heading_up.blockSignals(False)
+
     def on_alert(self, msg):
+        if self.recording is not None:
+            self.recording.observe('/alerts')
         try:
             a = json.loads(msg.data)
         except ValueError:
             return
-        a['status'] = 'new'
+        a['status'] = self.alerts.handled.get(a['event'], 'new')
         self.current = a
+        self.alerts.on_alert(a, time.monotonic())
         self.show_alert()
-        QApplication.beep()
 
     def on_status(self, msg):
         try:
-            self.status = json.loads(msg.data)
+            status = json.loads(msg.data)
         except ValueError:
             return
+        if 'radar_status' in status:
+            style = ('color: #8d6e00; font-weight: bold' if status['radar_degraded']
+                     else 'color: #2e7d32')
+            self.radar_status.setStyleSheet(style)
+            self.radar_status.setText(status['radar_status'])
+            self.radar_status.show()
+            return
+        self.status = status
         self.last_status = time.monotonic()
         self.refresh_scan_control(self.last_status)
 
@@ -399,23 +476,47 @@ class OperatorPanel(QWidget):
         p = tf.transform.translation
         plot = self.route_plot
         pose = (p.x, p.y, quat_to_yaw(tf.transform.rotation))
-        if pose == plot.robot:
-            return
-        plot.robot = pose
-        if not plot.observed or math.dist(pose[:2], plot.observed[-1]) >= 0.05:
-            plot.observed.append(pose[:2])
-        plot.update()
+        changed = pose != plot.robot
+        if changed:
+            plot.robot = pose
+            if not plot.observed or math.dist(pose[:2], plot.observed[-1]) >= 0.05:
+                plot.observed.append(pose[:2])
+        tracking = plot.rotation.tracking
+        plot.advance_view(time.monotonic())
+        if changed or tracking:
+            plot.update()
 
     def on_radar(self, msg):
+        received_ns = time.time_ns() if self.real_b2 else None
         self.radar_msgs += 1
-        self.last_radar = time.monotonic()
+        self.last_radar = (self.recording.observe(RADAR_TOPIC) if self.recording is not None
+                           else time.monotonic())
+        if self.connection is not None:
+            self.connection.telemetry.observe(msg, received_ns)
         if self.real_b2 and msg.header.frame_id == RADAR_FRAME:
-            self.live_clouds.append((Time.from_msg(msg.header.stamp), msg))
+            stamp = Time.from_msg(msg.header.stamp)
+            self.live_clouds.append((stamp, msg))
+            tag = cloud_clutter_removal(msg)
+            if tag is not None:       # an empty cloud carries no tag
+                self.clutter_tag, self.clutter_ns = tag, stamp.nanoseconds
         elif self.route_plot.free_drive and msg.header.frame_id == RADAR_FRAME:
             self.preview_clouds.append((Time.from_msg(msg.header.stamp), msg))
         if self.raw_returns.isChecked():
             self.radar_plot.returns = (
                 read_cloud(msg)[:, :2] if msg.header.frame_id == RADAR_FRAME else ())
+
+    def on_base_velocity(self, msg):
+        sample = base_velocity_sample(msg)
+        if sample is not None:
+            self.motion.on_velocity(*sample)
+
+    def refresh_motion(self, now):
+        reading = self.motion.update(now)
+        robot = self.route_plot.robot
+        clutter_removal_on = (self.clutter_tag == 1.0
+                              and abs(now - self.clutter_ns) <= CLUTTER_MAX_AGE_NS)
+        self.route_plot.indicator.show_motion(describe(
+            reading, None if robot is None else robot[2], clutter_removal_on))
 
     def on_raw_toggle(self, checked):
         if not checked:
@@ -520,6 +621,8 @@ class OperatorPanel(QWidget):
         else:
             stamp = Time.from_msg(tf.header.stamp).nanoseconds
         if not self._live_fresh(stamp, now):
+            if self.live_pose_ns:
+                self.motion.on_pose_lost()
             self.live_pose_ns = 0
             self.park_anchor = plot.robot = None
         elif stamp != self.live_pose_ns:
@@ -530,6 +633,7 @@ class OperatorPanel(QWidget):
                 self.park_anchor, self.park_since = pose, stamp
             self.live_pose_ns = stamp
             plot.robot = pose
+            self.motion.on_pose(stamp, *pose)
             if not plot.observed or math.dist(pose[:2], plot.observed[-1]) >= 0.05:
                 plot.observed.append(pose[:2])
         self._check_capture(now)
@@ -551,6 +655,8 @@ class OperatorPanel(QWidget):
             self.map_cloud(msg, tf, t.nanoseconds)
         if not self._live_ready(now):
             plot.returns = ()
+        plot.advance_view(time.monotonic())
+        self.refresh_motion(now)
         plot.update()
         self.refresh_live_controls(now)
 
@@ -566,6 +672,7 @@ class OperatorPanel(QWidget):
         self.track_sample = stamp, tuple(row[:5] for row in rows)
         self.last_tracks = time.monotonic()
         self.track_paths.update(rows, self.last_tracks)
+        self.alerts.on_tracks(data['tracks'], data['stamp'], self.last_tracks)
 
     def refresh_plot(self, now):
         plot = self.radar_plot
@@ -599,18 +706,39 @@ class OperatorPanel(QWidget):
             return
         if d.get('run', self.log.get('run')) != self.log.get('run'):
             return
-        if (self.current and self.current['event'] == d.get('event')
-                and self.current['status'] == 'new'):
-            self.current['status'] = d.get('action', 'ack')
-            self.show_alert()
+        event, action = d.get('event'), d.get('action', 'ack')
+        if event is not None and action in ('ack', 'false_alarm'):
+            self.set_alert_state(event, action)
+            self.alerts.refresh(time.monotonic())
 
     def on_log_status(self, msg):
         try:
-            self.log = json.loads(msg.data)
+            log = json.loads(msg.data)
         except ValueError:
             return
+        prior_run = self.log.get('run')
+        self.log = log
         self.last_log = time.monotonic()
-        self.refresh_actions()
+        if prior_run is not None and log.get('run') != prior_run:
+            self.alerts.reset(self.last_log)
+            self.current = None
+            self.show_alert()
+        else:
+            self.refresh_actions()
+
+    def set_alert_state(self, event, action):
+        self.alerts.set_state(event, action)
+        if (self.current and self.current['event'] == event
+                and self.current['status'] == 'new'):
+            self.current['status'] = action
+            self.show_alert()
+
+    def acknowledge_live(self, events):
+        for event in events:
+            self.ack_pub.publish(String(data=json.dumps(dict(
+                event=event, action='ack', operator=self.operator))))
+            self.set_alert_state(event, 'ack')
+        self.alerts.refresh(time.monotonic())
 
     def handle(self, action):
         selected = self.selected_history_row()
@@ -621,18 +749,17 @@ class OperatorPanel(QWidget):
             self.pending_history_actions[row_id] = time.monotonic() + STALE_S
             self.ack_pub.publish(String(data=json.dumps(dict(
                 event=event, run=run, action=action, operator=self.operator))))
-            if self.current and self.current['event'] == event:
-                self.current['status'] = action
-                self.show_alert()
-            else:
-                self.refresh_actions()
+            self.set_alert_state(event, action)
+            self.alerts.refresh(time.monotonic())
+            self.refresh_actions()
             return
         if not self.current or self.current['status'] != 'new':
             return
-        self.current['status'] = action
+        event = self.current['event']
         self.ack_pub.publish(String(data=json.dumps(dict(
-            event=self.current['event'], action=action, operator=self.operator))))
-        self.show_alert()
+            event=event, action=action, operator=self.operator))))
+        self.set_alert_state(event, action)
+        self.alerts.refresh(time.monotonic())
 
     def show_alert(self):
         state = self.current['status'] if self.current else 'none'
@@ -776,6 +903,9 @@ class OperatorPanel(QWidget):
             self.radar_hz = self.radar_msgs / (now - self.radar_t)
             self.radar_msgs, self.radar_t = 0, now
         radar = '&nbsp;&nbsp; Radar %.0f Hz' % self.radar_hz
+        self.alerts.refresh(now)
+        if self.connection is not None:
+            self.connection.refresh(now)
         if self.real_b2:
             pose = self._live_fresh(self.live_pose_ns, self.node.get_clock().now().nanoseconds)
             self.footer.setText(f'B2 odometry: {"live" if pose else "unavailable"} · '
@@ -846,15 +976,32 @@ def main():
     p = node.get_parameter
     store = EventStore(p('db_dsn').value, p('sqlite_path').value, fallback=True, create=False)
     app = QApplication(sys.argv)
-    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    close_requested = False
+
+    def request_close(*_):
+        nonlocal close_requested
+        close_requested = True
+
+    signal.signal(signal.SIGINT, request_close)
+    signal.signal(signal.SIGTERM, request_close)
     panel = OperatorPanel(node, store, p('operator').value, real_b2=p('real_b2').value,
                           continuous=p('continuous_detection').value,
                           pin_ttl_s=p('alert_pin_ttl_s').value)
     listener = TransformListener(panel.tf_buffer, node)
     panel.show()
+
+    def tick():
+        nonlocal close_requested
+        if close_requested:
+            close_requested = False
+            panel.close()
+        else:
+            panel.spin()
+
     timer = QTimer()
-    timer.timeout.connect(panel.spin)
-    timer.start(10)
+    timer.timeout.connect(tick)
+    # spin_once handles one callback; field telemetry adds several 20 Hz subscriptions.
+    timer.start(5 if panel.real_b2 else 10)
     code = app.exec_()
     listener.unregister()
     store.close()

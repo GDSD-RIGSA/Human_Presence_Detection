@@ -274,6 +274,29 @@ def test_on_status_with_bad_json_keeps_the_old_time(panel):
     assert panel.last_status == first and panel.status == dict(robot='B2')
 
 
+def test_radar_pose_warning_persists_until_recovery(panel):
+    panel.show()
+    panel.on_status(msg(dict(robot='B2 sim')))
+    robot_time = panel.last_status
+
+    warning = 'Radar degraded: no stamped B2 pose, detection paused'
+    panel.on_status(msg(dict(radar_status=warning, radar_degraded=True)))
+    assert panel.radar_status.isVisible()
+    assert panel.radar_status.text() == warning
+    assert '#8d6e00' in panel.radar_status.styleSheet()
+    assert 'bold' in panel.radar_status.styleSheet()
+    assert panel.last_status == robot_time
+
+    panel.on_status(msg(dict(robot='B2 sim')))
+    panel.refresh_footer()
+    assert panel.radar_status.text() == warning
+
+    recovery = 'Radar recovered: stamped poses restored after 1.0 s (2 fallback clouds)'
+    panel.on_status(msg(dict(radar_status=recovery, radar_degraded=False)))
+    assert panel.radar_status.text() == recovery
+    assert '#8d6e00' not in panel.radar_status.styleSheet()
+
+
 def test_on_log_status_stores_the_log_status(panel):
     # Arrange / Act
     panel.on_log_status(msg(dict(ok=True, run=3)))
@@ -659,3 +682,100 @@ def test_map_labels_keep_the_selected_alert_then_live_people_and_skip_overlappin
         painter.end()
     # Assert
     assert drawn == ['Person #2', 'P3 · 2.0 m', '#4']
+
+
+# ------------------------------------------------------------------------ alerts view
+
+def track_row(event, track='P1', **kw):
+    row = dict(track=track, event=event, x=1.0, y=2.0, distance=3.0, bearing_deg=10.0,
+               state='new', last_seen=5.0, motion='moving')
+    row.update(kw)
+    return row
+
+
+def alert_rows(panel):
+    table = panel.alerts.table
+    return [[table.item(i, j).text() for j in range(6)] for i in range(table.rowCount())]
+
+
+def test_alerts_view_lists_live_people_and_acknowledging_a_row_publishes_the_ack(panel):
+    rows = [track_row(1), track_row(2, 'P2', motion='static')]
+    panel.on_tracks(msg(dict(stamp=5.5, tracks=rows)))
+    panel.on_alert(msg(alert(event=2, track='P2')))
+    panel.alerts.refresh(time.monotonic())
+    assert alert_rows(panel) == [['P1', '3.0 m', '10° left', '0.5 s ago', 'Moving', 'NEW'],
+                                 ['P2', '3.0 m', '10° left', '0.5 s ago', 'Held', 'NEW']]
+
+    panel.alerts.table.selectRow(1)
+    panel.alerts.ack_button.click()
+    assert [json.loads(m.data) for m in panel.published] == [
+        dict(event=2, action='ack', operator='alice')]
+    assert [r[5] for r in alert_rows(panel)] == ['NEW', 'Acknowledged']
+    # The big alert card follows, and the ack survives the detector still reporting 'new'.
+    assert panel.current['status'] == 'ack'
+    panel.on_tracks(msg(dict(stamp=6.0, tracks=[track_row(1), track_row(2, 'P2')])))
+    panel.alerts.refresh(time.monotonic())
+    assert [r[5] for r in alert_rows(panel)] == ['NEW', 'Acknowledged']
+
+
+def test_ack_all_acknowledges_every_open_person_once(panel):
+    panel.on_tracks(msg(dict(stamp=5.5, tracks=[track_row(1), track_row(2, 'P2'),
+                                                track_row(3, 'P3', state='ack')])))
+    panel.alerts.refresh(time.monotonic())
+    panel.alerts.ack_all_button.click()
+    assert [json.loads(m.data)['event'] for m in panel.published] == [1, 2]
+    assert not panel.alerts.ack_all_button.isEnabled()
+
+
+def test_big_card_buttons_and_other_operators_update_the_alert_list(panel):
+    panel.on_tracks(msg(dict(stamp=5.5, tracks=[track_row(1), track_row(2, 'P2')])))
+    panel.on_alert(msg(alert(event=1, track='P1')))
+    panel.ack_btn.click()
+    panel.log = dict(run=3)
+    panel.on_ack(msg(dict(event=2, action='false_alarm', run=3)))
+    panel.alerts.refresh(time.monotonic())
+    assert [r[5] for r in alert_rows(panel)] == ['Acknowledged', 'False alarm']
+
+
+def test_alert_list_resets_when_the_event_log_starts_a_new_run(panel):
+    panel.on_log_status(msg(dict(ok=True, backend='sqlite', where='x', run=1, counts={})))
+    panel.on_tracks(msg(dict(stamp=5.5, tracks=[track_row(1, state='ack')])))
+    panel.on_log_status(msg(dict(ok=True, backend='sqlite', where='x', run=2, counts={})))
+    assert not panel.alerts.handled and panel.alerts.table.rowCount() == 0
+
+
+def test_a_new_alert_beeps_once_and_the_mute_box_silences_it(qapp, store, monkeypatch):
+    beeps = []
+    monkeypatch.setattr(QApplication, 'beep', staticmethod(lambda: beeps.append(1)))
+    node = SimpleNamespace(create_publisher=lambda *a, **k: SimpleNamespace(publish=print),
+                           create_subscription=lambda *a, **k: None)
+    p = OperatorPanel(node, store, 'alice')
+    try:
+        p.on_alert(msg(alert(event=1)))
+        p.on_alert(msg(alert(event=1)))
+        p.alerts.mute.setChecked(True)
+        p.on_alert(msg(alert(event=2)))
+        assert beeps == [1]
+    finally:
+        p.close()
+
+
+def test_real_b2_panel_has_the_connection_settings_and_alerts_tabs(qapp, store, tmp_path,
+                                                                   monkeypatch):
+    monkeypatch.setenv('BAG_DIR', str(tmp_path / 'bags'))
+    node = SimpleNamespace(create_publisher=lambda *a, **k: SimpleNamespace(publish=print),
+                           create_subscription=lambda *a, **k: None,
+                           get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=1)))
+    live = OperatorPanel(node, store, 'alice', real_b2=True, b2_root=tmp_path)
+    try:
+        titles = [live.views.tabText(i) for i in range(live.views.count())]
+        assert titles == ['Radar', 'Live B2', 'Recording', 'Connection', 'Settings', 'Alerts']
+        assert live.views.currentWidget() is live.route_page
+        # With no scripts/b2 the checklist has a red item instead of the panel failing.
+        until_cli_failed = time.monotonic() + 5
+        while not live.connection.cli_error and time.monotonic() < until_cli_failed:
+            QApplication.processEvents()
+        assert live.connection.cli_error
+        live.refresh_footer()
+    finally:
+        live.close()

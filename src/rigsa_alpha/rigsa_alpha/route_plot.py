@@ -1,10 +1,12 @@
 """Top-down waypoint or live odometry view."""
 import math
+from functools import lru_cache
 
-from python_qt_binding.QtCore import QLineF, QPointF, QRectF, Qt
-from python_qt_binding.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
+from python_qt_binding.QtCore import QLineF, QPointF, QRectF, Qt, Signal
+from python_qt_binding.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 from python_qt_binding.QtWidgets import QWidget
 
+from rigsa_alpha.motion_indicator import MotionIndicator
 from rigsa_alpha.obstacle_grid import CELL_M
 from rigsa_alpha.scenario import ARENA_X, ARENA_Y
 from rigsa_alpha.track_paths import FADE_S
@@ -14,7 +16,8 @@ PATH_COLOR = '#66dbed'
 SCAN_COLOR = '#ffc76b'
 PERSON_COLOR = '#f4a1d7'
 OBSTACLE_FILL = QColor(220, 112, 38, 90)    # translucent so returns and pins show through
-OBSTACLE_EDGE = QColor(220, 112, 38, 200)
+OBSTACLE_EDGE = QPen(QColor(220, 112, 38, 200), 1)
+OBSTACLE_EDGE.setCosmetic(True)
 LABEL_BG = QColor(17, 29, 42, 215)
 # One colour per person (by alert number) for live tracks and their paths; none of them is the
 # orange of obstacles, the gold of radar returns, the cyan odometry trail or the pink alert pins.
@@ -26,9 +29,112 @@ TRACK_STATE_TEXT = {'new': '', 'ack': ' · ACK', 'false_alarm': ' · FALSE ALARM
 KEEP, TRACK, OTHER = 0, 1, 2
 DRIVE_KEYS = {Qt.Key_W, Qt.Key_A, Qt.Key_S, Qt.Key_D,
               Qt.Key_Up, Qt.Key_Left, Qt.Key_Down, Qt.Key_Right}
+ROTATE_STEP = math.radians(15)
+HEADING_DEADBAND = math.radians(2)    # heading changes smaller than this do not turn the view
+HEADING_SETTLE = math.radians(0.3)    # a turning view stops this close to the heading
+HEADING_TAU_S = 0.3                   # low-pass time constant of the heading-up view
+UPRIGHT = math.radians(0.5)           # tick labels line up with the axes within this angle
+MARGIN_X, MARGIN_Y = 28, 30           # grid area inset from the widget edge
+
+
+class ViewRotation:
+    """
+    How the map is turned on screen.
+
+    angle is the counter-clockwise rotation of the world; north up is 0. Heading up turns the view
+    so the B2 faces up, following a low-passed heading that ignores jitter under two degrees.
+    Otherwise the view is at the manual angle.
+    """
+
+    def __init__(self):
+        self.heading_up = False
+        self.manual = 0.0
+        self.heading = None     # filtered B2 heading while heading up
+        self.pose_known = False
+        self.tracking = False   # the filtered heading is catching up with the B2
+        self.stamp = 0.0
+
+    @property
+    def angle(self):
+        if self.heading_up and self.heading is not None:
+            return math.remainder(math.pi / 2 - self.heading, math.tau)
+        return self.manual
+
+    def set_heading_up(self, on, yaw=None):
+        self.heading_up = on
+        self.heading = yaw if on else None
+        self.pose_known = on and yaw is not None
+        self.tracking = False
+
+    def step(self, turns):
+        """Rotate by turns x 15 degrees (counter-clockwise positive), ending heading-up mode."""
+        self.manual = math.remainder(self.angle + turns * ROTATE_STEP, math.tau)
+        self.set_heading_up(False)
+
+    def reset(self):
+        self.manual = 0.0
+        self.set_heading_up(False)
+
+    def track(self, yaw, now):
+        """Follow the B2 heading (radians, None if unknown) at monotonic time now (seconds)."""
+        dt = min(max(now - self.stamp, 0.0), 1.0)
+        self.stamp = now
+        if not self.heading_up:
+            return
+        if yaw is None:
+            self.pose_known = self.tracking = False
+            return  # keep the map oriented where it was, but do not claim a live heading
+        if not self.pose_known:
+            self.heading = yaw
+            self.pose_known = True
+            return
+        error = math.remainder(yaw - self.heading, math.tau)
+        if not self.tracking and abs(error) < HEADING_DEADBAND:
+            return
+        if abs(error) < HEADING_SETTLE:
+            self.heading, self.tracking = yaw, False
+            return
+        self.tracking = True
+        self.heading = math.remainder(
+            self.heading + error * (1 - math.exp(-dt / HEADING_TAU_S)), math.tau)
+
+    def text(self):
+        angle = math.degrees(self.angle)
+        if self.heading_up:
+            return 'B2 heading up' if self.pose_known else 'Heading up · no B2 pose'
+        if abs(angle) < 0.5:
+            return 'North up'
+        return f'Rotated {abs(angle):.0f}° {"ccw" if angle > 0 else "cw"}'
+
+
+class ViewTransform:
+    """World metres to widget pixels: rotate by angle about ref, scale, flip y, move to origin."""
+
+    def __init__(self, ref, origin, scale, angle, rect):
+        self.ref, self.origin, self.scale, self.angle, self.rect = ref, origin, scale, angle, rect
+        self.cos, self.sin = math.cos(angle), math.sin(angle)
+
+    def point(self, x, y):
+        dx, dy = x - self.ref[0], y - self.ref[1]
+        return QPointF(self.origin[0] + self.scale * (self.cos * dx - self.sin * dy),
+                       self.origin[1] - self.scale * (self.sin * dx + self.cos * dy))
+
+    def world(self, px, py):
+        u, v = (px - self.origin[0]) / self.scale, (self.origin[1] - py) / self.scale
+        return (self.ref[0] + self.cos * u + self.sin * v,
+                self.ref[1] - self.sin * u + self.cos * v)
+
+    def world_bounds(self):
+        """Axis-aligned world box covering the grid area, whatever the rotation."""
+        corners = [self.world(x, y) for x in (self.rect.left(), self.rect.right())
+                   for y in (self.rect.top(), self.rect.bottom())]
+        xs, ys = zip(*corners)
+        return min(xs), max(xs), min(ys), max(ys)
 
 
 class RoutePlot(QWidget):
+    view_changed = Signal()
+
     def __init__(self):
         super().__init__()
         self.setMinimumSize(310, 300)
@@ -46,10 +152,64 @@ class RoutePlot(QWidget):
         self.follow = True
         self.center = (0.0, 0.0)
         self.zoom = 2.0
-        self.scale = 1.0
         self.drag = None
         self.keys = set()
+        self.rotation = ViewRotation()
+        self.indicator = MotionIndicator(self)
+        self.indicator_corner = 0
+        self.indicator.resized.connect(self.update)
+        self.indicator.hide()
         self.setFocusPolicy(Qt.StrongFocus)
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self.indicator.fit_width(self.width() - 12)
+
+    def _place_indicator(self, markers, compass):
+        width, height = self.indicator.width(), self.indicator.height()
+        left = min(MARGIN_X + 6, (self.width() - width) // 2)
+        right = self.width() - left - width
+        bottom, top = self.height() - MARGIN_Y - height - 6, MARGIN_Y + 6
+        corners = ((left, bottom), (right, bottom), (left, top), (right, top))
+        # Keep the current corner on ties, including after a resize. Measure on screen, after
+        # rotation, pan and zoom; leave room for the compass and its heading label.
+        best, best_score = 0, len(markers) + 1
+        for corner, (x, y) in enumerate(corners):
+            if compass and (corner == 2 or (corner == 3 and x < MARGIN_X + 210)):
+                continue
+            score = sum(x - 58 <= marker.x() <= x + width + 10
+                        and y - 16 <= marker.y() <= y + height + 10 for marker in markers)
+            if score < best_score or (score == best_score and corner == self.indicator_corner):
+                best, best_score = corner, score
+        self.indicator_corner = best
+        x, y = corners[best]
+        if x != self.indicator.x() or y != self.indicator.y():
+            self.indicator.move(x, y)
+
+    def view_angle(self):
+        """Rotation of the world on screen; only the live and arena maps can be turned."""
+        return self.rotation.angle if self.free_drive or self.live else 0.0
+
+    def rotate_view(self, turns):
+        self.rotation.step(turns)
+        self.view_changed.emit()
+        self.update()
+
+    def reset_north(self):
+        self.rotation.reset()
+        self.view_changed.emit()
+        self.update()
+
+    def set_heading_up(self, on):
+        self.rotation.set_heading_up(on, None if self.robot is None else self.robot[2])
+        self.view_changed.emit()
+        self.update()
+
+    def advance_view(self, now):
+        """Follow the B2 pose; now is monotonic seconds."""
+        if self.follow and self.robot is not None:
+            self.center = self.robot[:2]
+        self.rotation.track(None if self.robot is None else self.robot[2], now)
 
     def drive_axes(self):
         keys = self.keys
@@ -106,15 +266,19 @@ class RoutePlot(QWidget):
             delta = event.pos() - self.drag
             if delta.x() or delta.y():
                 self.drag = event.pos()
+                x, y = self.pan_target(delta.x(), delta.y())
                 self.follow = False
-                x, y = self.center
-                x, y = x - delta.x() / self.scale, y + delta.y() / self.scale
                 self.center = ((x, y) if self.live else
                                (max(-ARENA_X, min(ARENA_X, x)),
                                 max(-ARENA_Y, min(ARENA_Y, y))))
                 self.update()
         else:
             super().mouseMoveEvent(event)
+
+    def pan_target(self, dx, dy):
+        """View centre after the map is dragged dx, dy pixels; drags follow the screen."""
+        view = self.view_transform()
+        return view.world(self.width() / 2 - dx, self.height() / 2 - dy)
 
     def mouseReleaseEvent(self, event):  # noqa: N802 - Qt override
         self.drag = None
@@ -133,56 +297,77 @@ class RoutePlot(QWidget):
         finally:
             p.end()
 
-    def draw_map(self, p):
+    def view_transform(self):
+        w, h = self.width(), self.height()
         if self.free_drive or self.live:
-            if self.follow and self.robot is not None:
-                self.center = self.robot[:2]
-            scale = min((self.width() - 56) / (2 * ARENA_X),
-                        (self.height() - 60) / (2 * ARENA_Y)) * self.zoom
-            cx, cy = self.center
-            xmin, xmax = cx - (self.width() - 56) / (2 * scale), cx + (
-                self.width() - 56) / (2 * scale)
-            ymin, ymax = cy - (self.height() - 60) / (2 * scale), cy + (
-                self.height() - 60) / (2 * scale)
-        else:
-            xs, ys = zip(*self.plan)
-            xmin, xmax = math.floor(min(xs)) - 4, math.ceil(max(xs)) + 4
-            ymin, ymax = math.floor(min(ys)) - 2, math.ceil(max(ys)) + 4
-            scale = min((self.width() - 56) / (xmax - xmin),
-                        (self.height() - 60) / (ymax - ymin))
-        self.scale = scale
-        x0 = (self.width() - (xmax - xmin) * scale) / 2
-        y0 = (self.height() + (ymax - ymin) * scale) / 2
+            scale = min((w - 2 * MARGIN_X) / (2 * ARENA_X),
+                        (h - 2 * MARGIN_Y) / (2 * ARENA_Y)) * self.zoom
+            rect = QRectF(MARGIN_X, MARGIN_Y, w - 2 * MARGIN_X, h - 2 * MARGIN_Y)
+            # The view centre is the middle of the widget, so rotation turns the map about it.
+            ref = self.robot[:2] if self.follow and self.robot is not None else self.center
+            return ViewTransform(ref, (w / 2, h / 2), scale, self.view_angle(), rect)
+        xs, ys = zip(*self.plan)
+        xmin, xmax = math.floor(min(xs)) - 4, math.ceil(max(xs)) + 4
+        ymin, ymax = math.floor(min(ys)) - 2, math.ceil(max(ys)) + 4
+        scale = min((w - 2 * MARGIN_X) / (xmax - xmin), (h - 2 * MARGIN_Y) / (ymax - ymin))
+        x0 = (w - (xmax - xmin) * scale) / 2
+        y0 = (h + (ymax - ymin) * scale) / 2
+        rect = QRectF(x0, y0 - (ymax - ymin) * scale, (xmax - xmin) * scale,
+                      (ymax - ymin) * scale)
+        return ViewTransform((xmin, ymin), (x0, y0), scale, 0.0, rect)
 
-        def point(x, y):
-            return QPointF(x0 + (x - xmin) * scale, y0 - (y - ymin) * scale)
+    def draw_map(self, p):
+        view = self.view_transform()
+        point = view.point
+        angle = view.angle
+        upright = abs(angle) <= UPRIGHT
+        compass = not upright or self.rotation.heading_up
+        xmin, xmax, ymin, ymax = view.world_bounds()
 
-        tick = 5 if (self.free_drive or self.live) and scale < 35 else 1
+        tick = 5 if (self.free_drive or self.live) and view.scale < 35 else 1
+        if not upright:
+            p.setClipRect(view.rect)
+        p.setPen(QColor('#35495e'))
         for x in range(math.ceil(xmin / tick) * tick, math.floor(xmax) + 1, tick):
-            p.setPen(QColor('#35495e'))
             p.drawLine(QLineF(point(x, ymin), point(x, ymax)))
-            p.setPen(QColor('#a6b7c8'))
-            p.drawText(point(x, ymin) + QPointF(-5, 16), str(x))
         for y in range(math.ceil(ymin / tick) * tick, math.floor(ymax) + 1, tick):
-            p.setPen(QColor('#35495e'))
             p.drawLine(QLineF(point(xmin, y), point(xmax, y)))
+        p.setClipping(False)
+        title = 'B2 odometry · metres' if self.live else 'Local map · metres'
+        if not compass and not self.live:
+            title += ' · ↑ North'
+        if upright:
+            # Tick numbers sit on the grid area's bottom and left edges; a turned map has no
+            # such edges, so it shows a compass and the grid spacing instead.
             p.setPen(QColor('#a6b7c8'))
-            p.drawText(point(xmin, y) + QPointF(-20, 5), str(y))
-        p.drawText(QRectF(0, 1, self.width(), 24), Qt.AlignCenter,
-                   'B2 odometry · metres' if self.live else 'Local map · metres · ↑ North')
+            for x in range(math.ceil(xmin / tick) * tick, math.floor(xmax) + 1, tick):
+                p.drawText(point(x, ymin) + QPointF(-5, 16), str(x))
+            for y in range(math.ceil(ymin / tick) * tick, math.floor(ymax) + 1, tick):
+                p.drawText(point(xmin, y) + QPointF(-20, 5), str(y))
+        else:
+            title += f' · grid {tick} m'
+        p.setPen(QColor('#a6b7c8'))
+        p.drawText(QRectF(0, 1, self.width(), 24), Qt.AlignCenter, title)
         if self.free_drive:
             p.setPen(QPen(QColor(PLAN_COLOR), 2))
-            p.drawRect(QRectF(point(-ARENA_X, ARENA_Y), point(ARENA_X, -ARENA_Y)))
-        cells = QPainterPath()
-        for ix, iy in self.obstacles:
-            x, y = ix * CELL_M, iy * CELL_M
-            if xmin - CELL_M <= x <= xmax and ymin - CELL_M <= y <= ymax:
-                cells.addRect(QRectF(point(x, y + CELL_M), point(x + CELL_M, y)))
-        if not cells.isEmpty():
-            # Merge adjacent 40 cm cells into one outlined area instead of separate squares.
-            p.setPen(QPen(OBSTACLE_EDGE, 1))
-            p.setBrush(OBSTACLE_FILL)
-            p.drawPath(cells.simplified())
+            p.setBrush(Qt.NoBrush)
+            p.drawPolygon(QPolygonF([point(-ARENA_X, ARENA_Y), point(ARENA_X, ARENA_Y),
+                                     point(ARENA_X, -ARENA_Y), point(-ARENA_X, -ARENA_Y)]))
+        if self.obstacles:
+            cells = tuple((ix, iy) for ix, iy in self.obstacles
+                          if xmin - CELL_M <= ix * CELL_M <= xmax
+                          and ymin - CELL_M <= iy * CELL_M <= ymax)
+            if cells:
+                # The visible cells often stay the same as the pose and returns change.
+                # Cache their union in grid coordinates, independent of the view angle.
+                origin = point(0, 0)
+                c, s = view.cos * view.scale * CELL_M, view.sin * view.scale * CELL_M
+                p.save()
+                p.setWorldTransform(QTransform(c, -s, -s, -c, origin.x(), origin.y()), True)
+                p.setPen(OBSTACLE_EDGE)
+                p.setBrush(OBSTACLE_FILL)
+                p.drawPath(_obstacle_path(cells))
+                p.restore()
         labels = []      # (text, baseline anchor, colour, rank); drawn last, on top
         if self.plan:
             p.setPen(QPen(QColor(PLAN_COLOR), 7, Qt.DashLine))
@@ -205,14 +390,17 @@ class RoutePlot(QWidget):
 
         if self.robot is not None:
             x, y, yaw = self.robot
-            self.draw_heading(p, point(x, y), yaw, '#e5f1fc')
-        self.draw_tracks(p, point, labels)
+            self.draw_heading(p, point(x, y), yaw + angle, '#e5f1fc')
+        markers = None if self.indicator.isHidden() else []
+        self.draw_tracks(p, point, labels, markers)
         # Selected alert last so its pin sits on top of nearby ones.
         for row_id, event, rx, ry, yaw, px, py in sorted(
                 self.events, key=lambda row: row[0] == self.selected_event):
             selected = row_id == self.selected_event
             if px is not None and py is not None:
                 center = point(px, py)
+                if markers is not None:
+                    markers.append(center)
                 color = PERSON_COLOR if selected else '#b68ca9'
                 p.setPen(QColor(color))
                 p.setBrush(QColor(color))
@@ -222,11 +410,40 @@ class RoutePlot(QWidget):
                                center + QPointF(10, -7), color, KEEP if selected else OTHER))
             if selected and None not in (rx, ry, yaw):
                 center = point(rx, ry)
-                self.draw_heading(p, center, yaw, SCAN_COLOR)
+                self.draw_heading(p, center, yaw + angle, SCAN_COLOR)
                 labels.append((f'B2 at #{event}', center + QPointF(12, 20), SCAN_COLOR, KEEP))
         self.draw_labels(p, labels)
+        if compass:
+            self.draw_compass(p, angle)
+        if markers is not None:
+            self._place_indicator(markers, compass)
 
-    def draw_tracks(self, p, point, labels):
+    def draw_compass(self, p, angle):
+        """Which way the map's north (+y) and east (+x) point on the turned screen."""
+        c = QPointF(MARGIN_X + 40, MARGIN_Y + 50)
+        p.setPen(QPen(QColor('#35495e'), 1))
+        p.setBrush(LABEL_BG)
+        p.drawEllipse(c, 28, 28)
+        cos, sin = math.cos(angle), math.sin(angle)
+        for label, screen, color, width in (('N', QPointF(-sin, -cos), '#ff8a80', 2.6),
+                                            ('E', QPointF(cos, -sin), '#a6b7c8', 1.6)):
+            p.setPen(QPen(QColor(color), width, Qt.SolidLine, Qt.RoundCap))
+            tip = c + screen * 20
+            p.drawLine(c, tip)
+            side = QPointF(-screen.y(), screen.x())
+            p.setBrush(QColor(color))
+            p.drawPolygon(QPolygonF([tip + screen * 4, tip - screen * 4 + side * 4,
+                                     tip - screen * 4 - side * 4]))
+            p.drawText(c + screen * 36 + QPointF(-4, 5), label)
+        anchor = c + QPointF(-30, 50)
+        text = self.rotation.text()
+        p.setPen(Qt.NoPen)
+        p.setBrush(LABEL_BG)
+        p.drawRoundedRect(label_rect(p.fontMetrics(), text, anchor), 3, 3)
+        p.setPen(QColor('#a6b7c8'))
+        p.drawText(anchor, text)
+
+    def draw_tracks(self, p, point, labels, markers):
         """Live people as dots with the path each has walked; a lost one's path fades out."""
         for track, event, state, distance, path, age in self.tracks:
             if not path:
@@ -242,6 +459,8 @@ class RoutePlot(QWidget):
             if age:
                 continue
             head = point(*path[-1])
+            if markers is not None:
+                markers.append(head)
             p.setPen(QPen(QColor('#111d2a'), 1.5))
             p.setBrush(color)
             p.drawEllipse(head, 6, 6)
@@ -275,6 +494,14 @@ class RoutePlot(QWidget):
         p.setBrush(QColor(color))
         p.drawPolygon(QPolygonF([tip, tail + side, tail - side]))
         p.setPen(QColor(color))
+
+
+@lru_cache(maxsize=8)
+def _obstacle_path(cells):
+    path = QPainterPath()
+    for ix, iy in cells:
+        path.addRect(ix, iy, 1, 1)
+    return path.simplified()
 
 
 def label_rect(metrics, text, anchor):
