@@ -182,6 +182,48 @@ def test_radar_velocity_comes_from_the_radar_pose_change_and_is_none_without_his
     assert v == pytest.approx([0.5, 0.2])
 
 
+@pytest.mark.parametrize('sec', [0.0, 0.059, 0.06])
+def test_cloud_whose_shifted_stamp_is_at_or_before_ros_clock_zero_has_no_stamped_pose(sec):
+    from rclpy.time import Time as RosTime
+    from rigsa_alpha.detector_node import cloud_pose_time
+    assert cloud_pose_time(RosTime(seconds=sec).to_msg(), -60_000_000) is None
+
+
+@pytest.mark.parametrize('sec', [0.05, 0.2])
+def test_tf_velocity_waits_until_two_explicit_times_are_available_near_clock_zero(sec):
+    from rclpy.time import Time as RosTime
+    from rigsa_alpha.common import make_tf
+    from rigsa_alpha.detector_node import radar_velocity
+    from tf2_ros import Buffer
+
+    buffer = Buffer()
+    for t, x in ((0.0, 0.0), (0.05, 0.05), (0.2, 0.2), (0.3, 0.3)):
+        buffer.set_transform(
+            make_tf(RosTime(seconds=t).to_msg(), 'map', 'radar_link', (x, 0.0, 0.0)), 'test')
+    assert radar_velocity(buffer, 'radar_link', RosTime(seconds=sec)) is None
+
+
+def test_b2_velocity_adds_turning_lever_arm_and_rejects_stale_or_future_samples():
+    from geometry_msgs.msg import Point
+    from rclpy.time import Time as RosTime
+    from rigsa_alpha.common import make_cloud, make_tf
+    from rigsa_alpha.detector_node import cloud_radar_velocities
+    from tf2_ros import Buffer
+    buffer = Buffer()
+    scene_times = (10.0, 10.1, 10.2, 10.3, 10.4)
+    for sec in scene_times:
+        buffer.set_transform(
+            make_tf(RosTime(seconds=sec).to_msg(), 'map', 'radar_link', (2., 1.34, 0.8)), 'test')
+    msg = make_cloud([[3.0, 0.0, 0.0, 24.0, -1.0]], Time(sec=10), frame='radar_link')
+    # The base heading is +y: yaw rotates the 34 cm offset to the left (towards -x).
+    samples = [(10_150_000_000, 0.1, 0.2, 1.25), (10_450_000_000, 5.0, 0.0, 0.0)]
+    coords = dict(samples=samples, sensor_xy=(2.0, 1.34), robot=Point(x=2.0, y=1.0))
+    _, before_tf_warmup = cloud_radar_velocities(buffer, msg, RosTime(seconds=10.16), **coords)
+    _, stale = cloud_radar_velocities(buffer, msg, RosTime(seconds=10.4), **coords)
+    assert before_tf_warmup == pytest.approx((-0.325, 0.2))
+    assert stale == pytest.approx((0.0, 0.0))
+
+
 # ----------------------------------------------------------- event_logger_node
 
 class FakeWriter:
@@ -371,3 +413,23 @@ def test_on_alert_with_nobody_in_the_simulation_is_false():
     # Assert
     assert ev.false_alerts == 1
     assert ev.logger.lines[0][0] == 'warn'
+
+
+def test_publish_tracks_carries_what_the_operator_alert_list_shows():
+    # Arrange
+    sent, markers = [], []
+    tr = SimpleNamespace(pos=(1.0, 3.0), event=7, id=4, state='new', last_fresh=99.5,
+                         life='static')
+    node = SimpleNamespace(
+        relative=lambda t, robot: DetectorNode.relative(None, t, robot),
+        detector=SimpleNamespace(confirmed_tracks=lambda: [tr]),
+        tracks_pub=SimpleNamespace(publish=sent.append),
+        marker_pub=SimpleNamespace(publish=markers.append),
+        markers=lambda robot, tracks: ('markers', tracks))
+    # Act
+    DetectorNode.publish_tracks(node, (1.0, 1.0, 0.0), SimpleNamespace(stamp=Time(sec=100)))
+    # Assert: ID, distance, bearing, time of the last fresh return and held/moving
+    data = json.loads(sent[0].data)
+    assert data['stamp'] == 100.0
+    assert data['tracks'] == [dict(track=4, event=7, x=1.0, y=3.0, distance=2.0, state='new',
+                                   bearing_deg=90.0, last_seen=99.5, motion='static')]

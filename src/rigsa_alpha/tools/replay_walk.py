@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Replay operator recordings of the walking B2 through the real-B2 detector, offline.
 
-Record on the operator machine while real_b2.launch.py runs:
+Record on the operator machine while real_b2.launch.py runs (scripts/b2_session.sh rec <scene>
+does this):
 
-    ros2 bag record -o ~/rigsa_bags/walk_<when> /radar/live_points /tf /tf_static /tracks /alerts \
-      /radar/foreground /scene_mark
+    ros2 bag record -o ~/rigsa_bags/<scene> /radar/live_points /tf /tf_static /alerts /scene_mark
 
 and mark what really happens with tools/scene_mark.py while recording.
 
@@ -16,7 +16,8 @@ Then, with Humble and the workspace sourced:
 
 Each cloud is placed with the recording's own TF at its stamp, as detector_node does live, with the
 field tuning of real_b2.launch.py (REAL_RADAR_TRACKING + params/room_improved.yaml +
-static_doppler, no map, no wall mask). A run therefore shows what the field launch reports.
+REAL_B2_FIELD, no map, no wall mask). Replay uses the full TF history and skips clouds with no
+stamped pose; live waits up to 3 s and can then fall back to the latest pose available to it.
   --set       detector parameter overrides (any detector_node parameter)
   --sweep     every combination of the listed values, one result row per run
   --pose-offset  look the pose up S seconds later (negative: earlier), to probe radar/pose timing
@@ -28,17 +29,21 @@ static_doppler, no map, no wall mask). A run therefore shows what the field laun
 furniture or walls rather than people.
 
 Ground truth comes from the /scene_mark marks recorded in the bag (tools/scene_mark.py) and an
-optional truth.yaml in the bag folder, which can add the marks that were forgotten:
+optional truth.yaml in the bag folder, which can add the marks that were forgotten and correct a
+mount that was recorded wrong (--mount overrides it):
 
     people: 1                  # different people in the recording (what --expect says)
     marks:                     # extra marks, t in seconds from the first radar cloud
       - {t: 4.0, label: people 1}
       - {t: 21.5, label: people 0}
+    mount: "0.34 0 0.30 0 0 3.14159"   # base_link -> radar_link, RADAR_MOUNT order
+    bag_marks: false           # ignore the marks recorded in the bag (they were wrong)
 
 Mark labels: "people N" = from now on N people are in the radar's view; "spot X Y" = from now
 on the person stands on a floor mark X m ahead of and Y m left of where the B2 started, until
 the next mark. Anything else is a note. With marks the run also reports:
-  coverage   share of frames with at least N people tracked (frames with N >= 1)
+  coverage   share of the marked people tracked, averaged across frames with N >= 1
+  seen       same as coverage, but only counts confirmed tracks hit in the last 0.5 s
   ghosts     share of frames with more tracks than people in view (any N, including 0)
   false      alerts raised while the marks say nobody is in view
   confirm    seconds from each "people N" increase until N people are tracked
@@ -47,6 +52,7 @@ the next mark. Anything else is a note. With marks the run also reports:
              (ahead, left) of the track from the mark: a constant offset points at the mount
 """
 import argparse
+from collections import deque
 import csv
 import itertools
 import json
@@ -62,14 +68,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
 
 from rigsa_alpha.common import quat_to_yaw   # noqa: E402
-from rigsa_alpha.detection import (REAL_B2_STATIC_DOPPLER, REAL_RADAR_TRACKING,   # noqa: E402
-                                   Detector)
-from rigsa_alpha.detector_node import (DEFAULT_TUNING, cloud_in_map, radar_velocity,   # noqa: E402
-                                       relative_to)
+from rigsa_alpha.detection import REAL_B2_FIELD, REAL_RADAR_TRACKING, Detector   # noqa: E402
+from rigsa_alpha.detector_node import (   # noqa: E402
+    BASE_VELOCITY_TOPIC, DEFAULT_TUNING, base_velocity_sample, cloud_clutter_removal,
+    cloud_in_map, cloud_pose, cloud_pose_time, cloud_radar_velocities, relative_to)
 from replay_room import load_params   # noqa: E402
 
 PARAMS_YAML = os.path.join(HERE, '..', 'params', 'room_improved.yaml')
 STILL_M, STILL_S = 0.6, 3.0
+SEEN_S = 0.5
 MARK_TOPIC = '/scene_mark'
 SPOT_HIT_M = 1.5      # m, a track farther than this from a floor mark does not count for it
 COLORS = ('#0072b2', '#009e73', '#cc79a7', '#e69f00', '#56b4e9', '#6b5b95')
@@ -79,10 +86,7 @@ def field_params(params_yaml=PARAMS_YAML):
     """Detector tuning of real_b2.launch.py."""
     params = dict(REAL_RADAR_TRACKING)
     params.update(load_params(params_yaml))
-    params['static_doppler'] = REAL_B2_STATIC_DOPPLER
-    params['height_band'] = False      # as real_b2.launch.py
-    params['ghost_filter'] = True      # as real_b2.launch.py
-    params['ghost_ratio'] = 2.0
+    params.update(REAL_B2_FIELD)
     return params
 
 
@@ -134,13 +138,22 @@ class Recording:
         if topic not in types:
             raise SystemExit(f'{path}: no {topic} (topics: {", ".join(sorted(types))})')
         wanted = [t for t in (topic, '/tf', '/tf_static', '/alerts', MARK_TOPIC) if t in types]
-        reader.set_filter(rosbag2_py.StorageFilter(topics=wanted))
+        reader.set_filter(rosbag2_py.StorageFilter(
+            topics=wanted + ([BASE_VELOCITY_TOPIC] if BASE_VELOCITY_TOPIC in types else [])))
         msgs = {t: [] for t in wanted}
         received = {t: [] for t in wanted}
+        self.base_velocities = []
         while reader.has_next():
             name, data, recv_ns = reader.read_next()
-            msgs[name].append(deserialize_message(data, get_message(types[name])))
-            received[name].append(recv_ns)
+            msg = deserialize_message(data, get_message(types[name]))
+            if name == BASE_VELOCITY_TOPIC:
+                sample = base_velocity_sample(msg)
+                if sample is not None:
+                    self.base_velocities.append(sample)
+            else:
+                msgs[name].append(msg)
+                received[name].append(recv_ns)
+        self.base_velocities.sort()
         self.clouds = sorted(msgs[topic], key=lambda m: stamp_ns(m.header.stamp))
         transforms = [t for m in msgs.get('/tf', []) for t in m.transforms]
         stamps = [stamp_ns(m.header.stamp) for m in self.clouds] + [
@@ -185,13 +198,20 @@ def parse_mark(data, recv_ns, first_recv_ns):
 
 
 def load_truth(path):
-    """{'people': N or None, 'marks': [(t, label)]} from a truth.yaml; empty when absent."""
+    """{'people': N or None, 'marks': [(t, label)], 'mount': text or None, 'bag_marks': bool}
+    from a truth.yaml; empty when absent."""
     if not path or not os.path.exists(path):
-        return dict(people=None, marks=[])
+        return dict(people=None, marks=[], mount=None, bag_marks=True)
     with open(path) as f:
         doc = yaml.safe_load(f) or {}
     marks = [(float(m['t']), str(m['label']).strip()) for m in doc.get('marks') or []]
-    return dict(people=doc.get('people'), marks=marks)
+    return dict(people=doc.get('people'), marks=marks, mount=doc.get('mount'),
+                bag_marks=bool(doc.get('bag_marks', True)))
+
+
+def truth_marks(rec, truth):
+    """The recording's marks plus truth.yaml's, or truth.yaml's alone with bag_marks: false."""
+    return sorted((rec.marks if truth['bag_marks'] else []) + truth['marks'])
 
 
 def mark_command(label):
@@ -239,25 +259,26 @@ def evaluate(run, marks, duration, people=None):
                 return span
         return spans[-1] if spans and t >= spans[-1][0] else None
 
-    covered = counted = ghosts = judged = 0
+    covered = evidence = counted = ghosts = judged = 0
     ids = set()
-    for t, seen in frames:
+    for t, tracks in frames:
         span = span_of(t)
         if span is None or span[2] is None:
             continue
         n = span[2]
         judged += 1
-        ghosts += len(seen) > n
+        ghosts += len(tracks) > n
         if n:
             counted += 1
-            covered += min(len(seen), n) / n
-            ids.update(tid for tid, _, _ in seen)
+            covered += min(len(tracks), n) / n
+            evidence += min(sum(recent for _, _, _, recent in tracks), n) / n
+            ids.update(tid for tid, _, _, _ in tracks)
     false = sum(1 for a in run['alerts']
                 if (span_of(a['t']) or (0, 0, None))[2] == 0)
     confirm, prev = [], 0
     for t0, t1, n, _ in spans:
         if n is not None and n > prev:
-            hit = next((t for t, seen in frames if t0 <= t < t1 and len(seen) >= n), None)
+            hit = next((t for t, tracks in frames if t0 <= t < t1 and len(tracks) >= n), None)
             confirm.append(None if hit is None else hit - t0)
         prev = n if n is not None else prev
     spot_err, spot_bias, spot_frames, spot_hits = [], [], 0, 0
@@ -268,13 +289,13 @@ def evaluate(run, marks, duration, people=None):
             if sp is None:
                 continue
             mx, my = x0 + c * sp[0] - s * sp[1], y0 + s * sp[0] + c * sp[1]
-            for t, seen in frames:
+            for t, tracks in frames:
                 if not t0 <= t < t1:
                     continue
                 spot_frames += 1
-                if not seen:
+                if not tracks:
                     continue
-                d, x, y = min((math.hypot(x - mx, y - my), x, y) for _, x, y in seen)
+                d, x, y = min((math.hypot(x - mx, y - my), x, y) for _, x, y, _ in tracks)
                 if d > SPOT_HIT_M:
                     continue
                 spot_hits += 1
@@ -282,6 +303,7 @@ def evaluate(run, marks, duration, people=None):
                 dx, dy = x - mx, y - my
                 spot_bias.append((c * dx + s * dy, -s * dx + c * dy))   # in the start frame
     out = dict(coverage=covered / counted if counted else None,
+               seen=evidence / counted if counted else None,
                ghosts=ghosts / judged if judged else None, false_alerts=false,
                confirm_s=confirm, extra_ids=(len(ids) - people if people is not None else None),
                spot_frames=spot_frames, spot_hit=spot_hits / spot_frames if spot_frames else None,
@@ -295,7 +317,8 @@ def format_scores(sc):
     def pct(v):
         return '-' if v is None else f'{100 * v:.0f} %'
     conf = ', '.join('never' if c is None else f'{c:.1f} s' for c in sc['confirm_s']) or '-'
-    line = (f'coverage {pct(sc["coverage"])}, ghosts {pct(sc["ghosts"])} of frames, '
+    line = (f'coverage {pct(sc["coverage"])}, seen {pct(sc["seen"])}, '
+            f'ghosts {pct(sc["ghosts"])} of frames, '
             f'{sc["false_alerts"]} false alert(s), confirm {conf}')
     if sc['extra_ids'] is not None:
         line += f', {sc["extra_ids"]:+d} extra ID(s)'
@@ -312,7 +335,8 @@ def csv_scores(sc):
     def num(v, digits=3):
         return '' if v is None else round(v, digits)
     bias = sc.get('spot_bias') or (None, None)
-    return dict(coverage=num(sc.get('coverage')), ghost_frames=num(sc.get('ghosts')),
+    return dict(coverage=num(sc.get('coverage')), seen=num(sc.get('seen')),
+                ghost_frames=num(sc.get('ghosts')),
                 false_alerts=sc.get('false_alerts', ''),
                 confirm_s=' '.join('never' if c is None else f'{c:.2f}'
                                    for c in sc.get('confirm_s', [])),
@@ -323,46 +347,74 @@ def csv_scores(sc):
 
 def replay(rec, params, pose_offset=0.0):
     """Run the detector over a recording; returns a dict of alerts, tracks and counts."""
-    from rclpy.time import Time
-    from tf2_ros import TransformException
-    det = Detector(None, **params)
-    offset_ns = round(pose_offset * 1e9)
+    return next(replay_many(rec, (params,), pose_offset))
+
+
+def replay_many(rec, configs, pose_offset=0.0):
+    """Yield runs in config order, sharing cloud transforms and each ego velocity source."""
+    detectors = deque(Detector(None, **params) for params in configs)
+    if not detectors:
+        return
+    sources = {det.b2_velocity for det in detectors if det.needs_sensor_velocity}
     t0 = stamp_ns(rec.clouds[0].header.stamp) * 1e-9 if rec.clouds else 0.0
-    alerts, tracks, robot_path, frames = [], {}, [], []
-    no_tf = tilted = 0
+    skipped = [0, 0]  # missing TF, tilted
+    inputs = _replay_inputs(rec, pose_offset, sources, skipped)
+    if len(detectors) > 1:
+        inputs = list(inputs)
+    while detectors:
+        yield _replay_frames(detectors.popleft(), inputs, t0, skipped)
+
+
+def _replay_inputs(rec, pose_offset, sources, skipped):
+    from tf2_ros import TransformException
+    offset_ns = round(pose_offset * 1e9)
+    samples = rec.base_velocities if True in sources else ()
     for msg in rec.clouds:
         frame = msg.header.frame_id
-        when = Time(nanoseconds=stamp_ns(msg.header.stamp) + offset_ns)
+        when = cloud_pose_time(msg.header.stamp, offset_ns)
+        if when is None:
+            skipped[0] += 1
+            continue
         try:
-            tf_radar = rec.buffer.lookup_transform('map', frame, when)
-            tf_robot = rec.buffer.lookup_transform('map', 'base_link', when).transform
+            tf_radar, tf_robot = cloud_pose(rec.buffer, frame, when)
         except TransformException:
-            no_tf += 1
+            skipped[0] += 1
             continue
-        pts, T = cloud_in_map(msg, tf_radar.transform)
+        pts, T = cloud_in_map(msg, tf_radar)
         if pts is None:
-            tilted += 1
+            skipped[1] += 1
             continue
-        vel = radar_velocity(rec.buffer, frame, when) if params.get('static_doppler') else None
+        sensor_xy = T[:2, 3]
+        velocities = (cloud_radar_velocities(
+            rec.buffer, msg, when, samples=samples, sensor_xy=sensor_xy,
+            robot=tf_robot.translation, need_tf=False in sources) if sources else (None, None))
         t = stamp_ns(msg.header.stamp) * 1e-9
         robot = (tf_robot.translation.x, tf_robot.translation.y, quat_to_yaw(tf_robot.rotation))
+        yield t, robot, pts, sensor_xy, velocities, cloud_clutter_removal(msg) == 1.0
+
+
+def _replay_frames(det, inputs, t0, skipped):
+    alerts, tracks, robot_path, frames = [], {}, [], []
+    for t, robot, pts, sensor_xy, velocities, clutter_removed in inputs:
         robot_path.append(robot)
-        for tr in det.update(pts, t, sensor_xy=T[:2, 3], sensor_vel=vel):
+        velocity = velocities[det.b2_velocity] if det.needs_sensor_velocity else None
+        for tr in det.update(pts, t, sensor_xy=sensor_xy, sensor_vel=velocity,
+                             clutter_removed=clutter_removed):
             dist, bearing = relative_to(tr.pos, robot)
             alerts.append(dict(t=t - t0, track=tr.id, event=tr.event, x=float(tr.pos[0]),
                                y=float(tr.pos[1]), distance=dist, bearing=bearing,
                                n_points=int(tr.n_points)))
-        seen = []
+        confirmed = []
         for tr in det.confirmed_tracks():
-            tracks.setdefault(tr.id, []).append((t - t0, float(tr.pos[0]), float(tr.pos[1]),
-                                                 tr.event))
-            seen.append((tr.id, float(tr.pos[0]), float(tr.pos[1])))
-        frames.append((t - t0, seen))
+            x, y = map(float, tr.pos)
+            tracks.setdefault(tr.id, []).append((t - t0, x, y, tr.event))
+            confirmed.append((tr.id, x, y, t - tr.last <= SEEN_S))
+        frames.append((t - t0, confirmed))
     still = still_tracks(tracks)
     lives = [rows[-1][0] - rows[0][0] for rows in tracks.values()]
     return dict(alerts=alerts, tracks=tracks, still=still, robot=robot_path, frames=frames,
-                no_tf=no_tf,
-                tilted=tilted, mean_track_s=float(np.mean(lives)) if lives else 0.0)
+                no_tf=skipped[0],
+                tilted=skipped[1], mean_track_s=float(np.mean(lives)) if lives else 0.0)
 
 
 def still_tracks(tracks):
@@ -459,7 +511,7 @@ def render_svg(rec, run, title, marks=()):
     return '\n'.join([*parts, '</g></svg>']) + '\n'
 
 
-def set_mount(rec, text):
+def set_mount(rec, text, out=print):
     """Replace the recording's static base_link -> radar_link with "x y z yaw pitch roll"."""
     from b2_radar.common import RADAR_FRAME, make_tf
     from builtin_interfaces.msg import Time as TimeMsg
@@ -474,7 +526,7 @@ def set_mount(rec, text):
             cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy)   # x, y, z, w (ZYX)
     rec.buffer.set_transform_static(
         make_tf(TimeMsg(), 'base_link', RADAR_FRAME, (x, y, z), quat), 'mount override')
-    print(f'   mount override: base_link -> {RADAR_FRAME} = {text}')
+    out(f'   mount override: base_link -> {RADAR_FRAME} = {text}')
 
 
 def main():
@@ -502,10 +554,10 @@ def main():
     rows = []
     for bag in a.bags:
         rec = Recording(bag, a.topic)
-        if a.mount:
-            set_mount(rec, a.mount)
         truth = load_truth(a.truth or os.path.join(bag, 'truth.yaml'))
-        marks = sorted(rec.marks + truth['marks'])
+        if a.mount or truth['mount']:
+            set_mount(rec, a.mount or truth['mount'])
+        marks = truth_marks(rec, truth)
         expect = a.expect if a.expect is not None else truth['people']
         print(f'== {rec.name}: {len(rec.clouds)} clouds over {rec.duration:.1f} s; the live run '
               f'raised {len(rec.live_alerts)} alert(s)')
