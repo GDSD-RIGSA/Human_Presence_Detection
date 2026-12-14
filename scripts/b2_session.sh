@@ -56,7 +56,9 @@ set -m
 
 pid_of() { b2_read_pid "$STATE/$1.pid" && echo "$PART_PID"; }
 alive() { b2_pid_alive "$STATE/$1.pid"; }
-group_empty() { ! pgrep -g "$1" -r R,S,D,T,t,I,W,X,x,K,P >/dev/null; }
+# pgrep -f can match a zombie's comm even though its command line is empty.
+pgrep_live() { pgrep -r R,S,D,T,t,I,W,K,P "$@"; }
+group_empty() { ! pgrep_live -g "$1" >/dev/null; }
 
 operator_env() { b2_ros_env "$OPERATOR_DOMAIN" '' workspace; }
 recording_env() { b2_ros_env "$OPERATOR_DOMAIN" unitree workspace; }
@@ -165,7 +167,7 @@ require_idle() {   # [panel:=false]: the dashboard to start has no panel, so a h
     for p in supervisor "${PARTS[@]}"; do
         alive "$p" && die "a session is running ($p): use scripts/b2 status or scripts/b2 down"
     done
-    others=$(pgrep -u "$(id -u)" -a -f "$pattern")
+    others=$(pgrep_live -u "$(id -u)" -a -f "$pattern")
     [ -z "$others" ] || die "already running outside a session, stop these first:"$'\n'"$others"
     [ -f "$RIGSA_REPO/install/rigsa_alpha/share/rigsa_alpha/launch/real_b2.launch.py" ] ||
         die "workspace not built: colcon build --packages-select b2_radar rigsa_alpha"
@@ -254,9 +256,9 @@ cmd_status() {
 panel_recorders() {
     local dash panel
     dash=$(pid_of dash) || return 1
-    panel=$(pgrep -g "$dash" -f '/lib/rigsa_alpha/operator_panel' | head -n 1) || return 1
+    panel=$(pgrep_live -g "$dash" -f '/lib/rigsa_alpha/operator_panel' | head -n 1) || return 1
     [ -n "$panel" ] || return 1
-    pgrep -P "$panel" -f 'ros2 bag record|rigsa_alpha[.]field_recording exec-recorder'
+    pgrep_live -P "$panel" -f 'ros2 bag record|rigsa_alpha[.]field_recording exec-recorder'
 }
 
 stop_dash() {
@@ -265,10 +267,10 @@ stop_dash() {
         # The panel closes its bag before exit. Ask it first, before ros2 launch
         # signals and potentially escalates all its nodes at once.
         dash=$(pid_of dash)
-        panel=$(pgrep -g "$dash" -f '/lib/rigsa_alpha/operator_panel' | head -n 1)
+        panel=$(pgrep_live -g "$dash" -f '/lib/rigsa_alpha/operator_panel' | head -n 1)
         if [ -n "$panel" ] && kill -INT "$panel" 2>/dev/null; then
             for ((i=0; i<88; i++)); do
-                b2_proc_stat "$panel" && [ "$PROC_STATE" != Z ] || break
+                b2_proc_stat "$panel" && [[ "$PROC_STATE" != [ZXx] ]] || break
                 sleep 0.25
             done
         fi
@@ -291,7 +293,7 @@ cmd_stop() {     # the supervisor first, so nothing is restarted; the recording 
     stop_local
     radar_stop || rc=1
     rm -f "$STATE/managed" "$STATE/stopping" "$STATE"/part.* "$STATE"/pc4.probe* "$STATE/unitree_env.result"
-    left=$(pgrep -u "$(id -u)" -a -f "$OURS")
+    left=$(pgrep_live -u "$(id -u)" -a -f "$OURS")
     if [ -n "$left" ]; then
         say "still running (not stopped by this script):"
         echo "$left"

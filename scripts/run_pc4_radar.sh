@@ -40,7 +40,7 @@ read_proc() {
     read -r -a proc <<< "${stat##*) }"
 }
 alive() {
-    read_pid && read_proc "$pid" && [ "${proc[19]}" = "$birth" ] && [ "${proc[0]}" != Z ]
+    read_pid && read_proc "$pid" && [ "${proc[19]}" = "$birth" ] && [[ "${proc[0]}" != [ZXx] ]]
 }
 
 # RIGSA mode: the mirror (42 on lo), or an explicitly authorized test for THIS account.

@@ -103,7 +103,12 @@ FAKE_PC4 = r'''#!/bin/bash
 S=$HOME/pc4
 mkdir -p "$S"
 skew=$(cat "$S/skew" 2>/dev/null || echo 0)
-alive() { read -r pid since < "$S/radar.pid" 2>/dev/null && kill -0 "$pid" 2>/dev/null; }
+alive() {
+    local stat
+    read -r pid since 2>/dev/null < "$S/radar.pid" &&
+        read -r stat 2>/dev/null < "/proc/$pid/stat" &&
+        [[ "${stat##*) }" != [ZXx]\ * ]]
+}
 # HOME/pc4/lie_count: the next N status probes say "stopped" although the radar runs (a probe that
 # lands between a restart's stop and start)
 lie() {
@@ -134,7 +139,14 @@ case "$1" in
         echo "$! $(( $(date +%s) + skew ))" > "$S/radar.pid"
         disown ;;
     --managed-stop)
-        if alive; then kill "$pid"; fi
+        if alive; then
+            kill "$pid" 2>/dev/null
+            for i in {1..100}; do
+                alive || break
+                sleep 0.01
+            done
+            alive && { echo "ERROR: managed radar did not stop" >&2; exit 1; }
+        fi
         rm -f "$S/radar.pid"
         echo "[pc4-radar] managed radar stopped" ;;
     --managed-logs) cat "$S/radar.log" ;;
@@ -369,10 +381,12 @@ def radar_pid(run):
 
 def pid_alive(pid):
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        with open(f'/proc/{pid}/stat', 'rb') as stat:
+            # The command name can contain spaces and parentheses.
+            state = stat.read().rsplit(b') ', 1)[1].split(b' ', 1)[0]
+    except (FileNotFoundError, ProcessLookupError):
         return False
-    return True
+    return state not in (b'Z', b'X', b'x')
 
 
 def test_up_starts_everything_and_prints_a_green_checklist(session):

@@ -80,5 +80,5 @@ b2_read_pid() {  # FILE: set PART_PID, PART_BIRTH and PART_SINCE (or empty on mi
 
 b2_pid_alive() {
     b2_read_pid "$1" && b2_proc_stat "$PART_PID" &&
-        [ "$PROC_BIRTH" = "$PART_BIRTH" ] && [ "$PROC_STATE" != Z ]
+        [ "$PROC_BIRTH" = "$PART_BIRTH" ] && [[ "$PROC_STATE" != [ZXx] ]]
 }
