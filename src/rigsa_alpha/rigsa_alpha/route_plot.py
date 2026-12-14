@@ -501,7 +501,8 @@ class RoutePlot(QWidget):
             if len(path) > 1:
                 p.setPen(QPen(color, 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
                 p.setBrush(Qt.NoBrush)
-                p.drawPolyline(QPolygonF([point(*xy) for xy in path]))
+                for segment in path_segments(path):
+                    p.drawPolyline(QPolygonF([point(*xy) for xy in segment]))
             if age:
                 continue
             head = point(*path[-1])
@@ -541,6 +542,19 @@ class RoutePlot(QWidget):
         p.setBrush(QColor(color))
         p.drawPolygon(QPolygonF([tip, tail + side, tail - side]))
         p.setPen(QColor(color))
+
+
+def path_segments(path):
+    """The runs of points between the breaks (None) of a track path; one point draws nothing."""
+    segments, run = [], []
+    for xy in path:
+        if xy is None:
+            segments.append(run)
+            run = []
+        else:
+            run.append(xy)
+    segments.append(run)
+    return [s for s in segments if len(s) > 1]
 
 
 @lru_cache(maxsize=8)

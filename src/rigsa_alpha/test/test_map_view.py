@@ -26,7 +26,7 @@ from rigsa_alpha.operator_panel import OperatorPanel  # noqa: E402
 from rigsa_alpha.robot_view import (COS_EL, SCALE, SIN_EL, STANDING_HEIGHT, WIDTH,  # noqa: E402
                                     Frame, RobotView, Sample)
 from rigsa_alpha.route_plot import (HEADING_DEADBAND, MARGIN_X, MARGIN_Y,  # noqa: E402
-                                    RoutePlot, ViewRotation)
+                                    RoutePlot, ViewRotation, path_segments)
 
 BACKGROUND = (17, 29, 42)
 GOLD = (255, 199, 107)
@@ -78,6 +78,13 @@ def heading_up(widget, yaw):
 
 
 # ------------------------------------------------------------------------------ transforms
+
+def test_a_path_is_drawn_as_separate_lines_around_its_breaks():
+    path = ((0.0, 0.0), (0.5, 0.0), None, (5.0, 5.0), (5.5, 5.0), (6.0, 5.0), None, (9.0, 9.0))
+    assert path_segments(path) == [[(0.0, 0.0), (0.5, 0.0)],
+                                   [(5.0, 5.0), (5.5, 5.0), (6.0, 5.0)]]
+    assert path_segments(((1.0, 1.0),)) == []
+
 
 def test_north_up_maps_the_view_centre_to_the_widget_centre_and_y_up(plot):
     view = plot.view_transform()

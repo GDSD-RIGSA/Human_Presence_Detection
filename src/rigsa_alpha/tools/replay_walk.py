@@ -76,6 +76,10 @@ from replay_room import load_params   # noqa: E402
 
 PARAMS_YAML = os.path.join(HERE, '..', 'params', 'room_improved.yaml')
 STILL_M, STILL_S = 0.6, 3.0
+FOV_HALF_DEG = 60.0
+MAP_MAX_RANGE_M = 9.0   # AWR1443 range when the detector sets no max_range
+TELEPORT_JUMP_M, TELEPORT_SPEED_MPS = 1.5, 2.5
+INHERIT_GAP_S, INHERIT_HOLD_M = 1.0, 1.5
 SEEN_S = 0.5
 MARK_TOPIC = '/scene_mark'
 SPOT_HIT_M = 1.5      # m, a track farther than this from a floor mark does not count for it
@@ -390,12 +394,13 @@ def _replay_inputs(rec, pose_offset, sources, skipped):
             robot=tf_robot.translation, need_tf=False in sources) if sources else (None, None))
         t = stamp_ns(msg.header.stamp) * 1e-9
         robot = (tf_robot.translation.x, tf_robot.translation.y, quat_to_yaw(tf_robot.rotation))
-        yield t, robot, pts, sensor_xy, velocities, cloud_clutter_removal(msg) == 1.0
+        yield (t, robot, pts, sensor_xy, math.atan2(T[1, 0], T[0, 0]), velocities,
+               cloud_clutter_removal(msg) == 1.0)
 
 
 def _replay_frames(det, inputs, t0, skipped):
-    alerts, tracks, robot_path, frames = [], {}, [], []
-    for t, robot, pts, sensor_xy, velocities, clutter_removed in inputs:
+    alerts, tracks, robot_path, frames, steps = [], {}, [], [], {}
+    for t, robot, pts, sensor_xy, sensor_yaw, velocities, clutter_removed in inputs:
         robot_path.append(robot)
         velocity = velocities[det.b2_velocity] if det.needs_sensor_velocity else None
         for tr in det.update(pts, t, sensor_xy=sensor_xy, sensor_vel=velocity,
@@ -408,12 +413,14 @@ def _replay_frames(det, inputs, t0, skipped):
         for tr in det.confirmed_tracks():
             x, y = map(float, tr.pos)
             tracks.setdefault(tr.id, []).append((t - t0, x, y, tr.event))
+            steps.setdefault(tr.id, []).append(
+                (t, x, y, tr.last, tr.life == 'static', sensor_xy[0], sensor_xy[1], sensor_yaw))
             confirmed.append((tr.id, x, y, t - tr.last <= SEEN_S))
         frames.append((t - t0, confirmed))
     still = still_tracks(tracks)
     lives = [rows[-1][0] - rows[0][0] for rows in tracks.values()]
     return dict(alerts=alerts, tracks=tracks, still=still, robot=robot_path, frames=frames,
-                no_tf=skipped[0],
+                steps=steps, no_tf=skipped[0],
                 tilted=skipped[1], mean_track_s=float(np.mean(lives)) if lives else 0.0)
 
 
@@ -426,6 +433,50 @@ def still_tracks(tracks):
                 and np.hypot(*(xy - xy[0]).T).max() <= STILL_M):
             out.append(tid)
     return out
+
+
+def outside_view(x, y, radar_x, radar_y, radar_yaw, max_range, margin_deg=0.0):
+    """True when a map point is outside the radar's field of view: farther than max_range,
+    beyond FOV_HALF_DEG + margin_deg from the boresight (this includes behind the radar)."""
+    dx, dy = x - radar_x, y - radar_y
+    if math.hypot(dx, dy) > max_range:
+        return True
+    azimuth = (math.atan2(dy, dx) - radar_yaw + math.pi) % (2 * math.pi) - math.pi
+    return abs(math.degrees(azimuth)) > FOV_HALF_DEG + margin_deg
+
+
+def identity_metrics(run, max_range=MAP_MAX_RANGE_M):
+    """Teleports and inherited IDs of a replayed run, over every reported track step.
+
+    teleports   consecutive reports of one ID that jump more than TELEPORT_JUMP_M or imply more
+                than TELEPORT_SPEED_MPS (positions are in the map, so the B2's own motion is out)
+    jumps       the teleports that jump more than TELEPORT_JUMP_M: a track that went to someone
+                else. The rest are fast steps of at most that far, centroid jitter of a measured
+                person at 10 Hz (0.25 m per frame is already 2.5 m/s)
+    inherited   a track took a measurement again after more than INHERIT_GAP_S without one, or
+                while its previous position was outside the radar's view (|azimuth| > 60 degrees
+                or beyond max_range, from the radar pose of that frame): a person who left and
+                someone else who arrived carry one ID. A held (stopped) person who resumes
+                within INHERIT_HOLD_M of the spot where they stopped is not counted.
+    Returns dict(teleports, jumps, inherited).
+    """
+    teleports = jumps = inherited = 0
+    for rows in run['steps'].values():
+        for prev, cur in zip(rows, rows[1:]):
+            dt = cur[0] - prev[0]
+            jump = math.hypot(cur[1] - prev[1], cur[2] - prev[2])
+            if jump > TELEPORT_JUMP_M:
+                jumps += 1
+            if jump > TELEPORT_JUMP_M or (dt > 0 and jump / dt > TELEPORT_SPEED_MPS):
+                teleports += 1
+            if cur[3] <= prev[3]:       # no new measurement in this frame
+                continue
+            if prev[4] and jump <= INHERIT_HOLD_M:
+                continue
+            if cur[3] - prev[3] > INHERIT_GAP_S or outside_view(
+                    prev[1], prev[2], *cur[5:8], max_range):
+                inherited += 1
+    return dict(teleports=teleports, jumps=jumps, inherited=inherited)
 
 
 def describe(params, base):

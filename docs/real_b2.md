@@ -486,7 +486,10 @@ detached from the terminal. Use `scripts/b2 logs <part>` to read
 
 **Live B2** draws each confirmed person as a coloured dot with the path they
 walked; a lost person's path fades out over 5 s, and continues if the detector
-gives them their ID back. Pink pins are saved alerts: the map hides them
+gives them their ID back. When an ID jumps farther than 1.5 m between two
+reports, or faster than 2.5 m/s, the line breaks there instead of drawing a
+straight segment across the map: that is usually someone else who took the ID
+(see the known limits). Pink pins are saved alerts: the map hides them
 after 30 s by default, but the event table keeps them.
 
 Moving dots and alert pins account for the age of the radar returns. The

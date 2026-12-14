@@ -66,7 +66,7 @@ def test_baseline_without_seen_shows_missing_value(tmp_path, capsys):
     baseline.write_text('name,people,alerts,false,extra,coverage,ghosts,still\n'
                         'walk,1,1,0,0,1.0,0.0,0\n')
     row = dict(name='walk', kind='field', people=1, alerts=1, false=0, extra=0,
-               coverage=1.0, seen=0.625, ghosts=0.0, still=0)
+               coverage=1.0, seen=0.625, ghosts=0.0, still=0, teleports=0, jumps=0, inherited=0)
     print_table([row], read_baseline(baseline))
     assert '62 % (-)' in capsys.readouterr().out
 

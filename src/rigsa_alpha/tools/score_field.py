@@ -22,6 +22,10 @@ summary line per combination. Columns:
   seen      coverage counting only confirmed tracks hit in the last 0.5 s
   ghosts    frames with too many tracks
   still     confirmed tracks that never moved (furniture, walls)
+  teleports reported track steps that jump > 1.5 m or imply > 2.5 m/s in the map
+  jumps     the teleports that jump > 1.5 m (the rest is centroid jitter of a measured person)
+  inherited tracks that took a measurement again after > 1 s without one or while outside the
+            radar's view (see replay_walk.identity_metrics): one ID for two people
 Summary: false and extra summed, coverage and seen averaged over recordings with people in view,
 alerts over people summed where people is known, rooms with one alert per person.
 --csv writes one row per recording and combination; --baseline marks changes against an earlier
@@ -42,8 +46,9 @@ sys.path.insert(0, os.path.join(HERE, '..'))
 sys.path.insert(0, HERE)
 
 from replay_room import load_params, replay as replay_room   # noqa: E402
-from replay_walk import (PARAMS_YAML, Recording, evaluate, field_params, load_truth,   # noqa: E402
-                         parse_overrides, parse_sweeps, replay, set_mount, truth_marks)
+from replay_walk import (  # noqa: E402
+    MAP_MAX_RANGE_M, PARAMS_YAML, Recording, evaluate, field_params, identity_metrics,
+    load_truth, parse_overrides, parse_sweeps, replay, set_mount, truth_marks)
 from rigsa_alpha.detection import REAL_RADAR_TRACKING   # noqa: E402
 
 ROOMS = os.path.normpath(os.path.join(HERE, '..', '..', '..', 'bags'))
@@ -52,7 +57,8 @@ ROOM_PEOPLE = {'s1_empty': 0, 's1_empty_room': 0, 's2_one': 1, 's2_one_walking':
                's3_two_side': 2, 's3_walk_stand_walk': 1, 's4_two_cross': 2,
                's5_two_close_partial': 2, 's6_three': 3, 's7_four': 4}
 MOVING_ONLY = ('static_doppler', 'height_band', 'doppler_check_m')
-COLUMNS = ('people', 'alerts', 'false', 'extra', 'coverage', 'seen', 'ghosts', 'still')
+COLUMNS = ('people', 'alerts', 'false', 'extra', 'coverage', 'seen', 'ghosts', 'still',
+           'teleports', 'jumps', 'inherited')
 PERCENT_COLUMNS = ('coverage', 'seen', 'ghosts')
 
 
@@ -84,10 +90,11 @@ def load_slices(root, quiet=False):
 
 
 def score_slice(rec, marks, people, params, pose_offset):
-    return score_run(rec, marks, people, replay(rec, params, pose_offset))
+    return score_run(rec, marks, people, replay(rec, params, pose_offset),
+                     params.get('max_range') or MAP_MAX_RANGE_M)
 
 
-def score_run(rec, marks, people, run):
+def score_run(rec, marks, people, run, max_range=MAP_MAX_RANGE_M):
     """Score an already replayed run against the field labels."""
     if people == 0 and not any(label.startswith('people ') for _, label in marks):
         marks = [(0.0, 'people 0')] + marks    # nobody in the recording: every alert is false
@@ -97,7 +104,7 @@ def score_run(rec, marks, people, run):
     return dict(name=rec.name, kind='field', people=people, alerts=len(run['alerts']),
                 false=sc.get('false_alerts'), extra=extra,
                 coverage=sc.get('coverage'), seen=sc.get('seen'), ghosts=sc.get('ghosts'),
-                still=len(run['still']))
+                still=len(run['still']), **identity_metrics(run, max_range))
 
 
 def room_params(params, params_yaml=PARAMS_YAML):
@@ -154,6 +161,9 @@ def summarize(rows):
     return dict(false=sum(r['false'] or 0 for r in field),
                 extra=sum(r['extra'] or 0 for r in field),
                 **rates,
+                teleports=sum(r['teleports'] for r in field),
+                jumps=sum(r['jumps'] for r in field),
+                inherited=sum(r['inherited'] for r in field),
                 alerts=sum(r['alerts'] for r in known), people=sum(r['people'] for r in known),
                 rooms_ok=sum(r['alerts'] == r['people'] for r in rooms), rooms=len(rooms))
 
@@ -173,7 +183,9 @@ def summary_line(s):
             f'coverage {fmt("coverage", s["coverage"])}, '
             f'alerts {s["alerts"]} for {s["people"]} people, '
             f'rooms {s["rooms_ok"]}/{s["rooms"]} one alert per person, '
-            f'seen {fmt("seen", s["seen"])}')
+            f'seen {fmt("seen", s["seen"])}, '
+            f'teleports {s["teleports"]} ({s["jumps"]} over 1.5 m), '
+            f'inherited IDs {s["inherited"]}')
 
 
 def print_table(rows, baseline):

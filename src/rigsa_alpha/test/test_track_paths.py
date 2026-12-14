@@ -50,11 +50,31 @@ def test_lost_person_fades_then_disappears():
     assert 'P1' not in later
 
 
-def test_reacquired_person_continues_the_same_path_within_the_fade_time():
+@pytest.mark.parametrize('xs, dt, broken', [
+    ([0.0, 0.5, 0.6, 5.0, 5.1], 0.1, True),      # 4.4 m between two reports
+    ([0.0, 0.5, 1.0, 1.5, 2.0], 0.1, False),     # 5 m/s but every report only 0.5 m apart
+    ([0.0, 1.0, 2.0, 3.0, 4.0], 0.2, True),      # 1 m steps at 0.2 s: 5 m/s, a jump
+    ([0.0, 1.0, 2.0, 3.0, 4.0], 0.5, False),     # 1 m steps at 0.5 s: 2 m/s walking
+    ([0.0, 0.6, 1.2, 3.0], 1.0, True),           # 1.8 m in a second: farther than 1.5 m
+])
+def test_path_breaks_where_the_track_jumps_instead_of_drawing_a_straight_line(xs, dt, broken):
+    # Arrange / Act
+    paths = TrackPaths()
+    t = walk(paths, 'P1', xs, 0.0, dt=dt)
+    # Assert: a None in the path separates the walks before and after the jump
+    [row] = paths.snapshot(t, STALE_S)
+    assert (None in row[4]) is broken
+    if broken:
+        i = row[4].index(None)
+        assert row[4][i - 1] is not None and row[4][i + 1] is not None
+        assert abs(row[4][i + 1][0] - row[4][i - 1][0]) > 0.5
+
+
+def test_returning_id_continues_the_path_when_it_could_have_walked_there():
     # Arrange
     paths = TrackPaths()
     t = walk(paths, 'P1', [0.0, 0.5], 0.0)
-    # Act: the detector gives the same ID back 2 s later, a little further on
+    # Act: the same ID is reported again 2 s later, a little further on
     t = walk(paths, 'P1', [1.5, 2.0], t + 2.0)
     # Assert
     [row] = paths.snapshot(t, STALE_S)
