@@ -159,6 +159,9 @@ class RoutePlot(QWidget):
         self.indicator_corner = 0
         self.indicator.resized.connect(self.update)
         self.indicator.hide()
+        self.robot_view = None
+        self.show_robot_view = False
+        self.robot_view_corner = 0
         self.setFocusPolicy(Qt.StrongFocus)
 
     def resizeEvent(self, event):  # noqa: N802 - Qt override
@@ -185,6 +188,44 @@ class RoutePlot(QWidget):
         x, y = corners[best]
         if x != self.indicator.x() or y != self.indicator.y():
             self.indicator.move(x, y)
+
+    def set_robot_view_visible(self, visible):
+        self.show_robot_view = visible
+        if not visible:
+            self.robot_view.hide()
+        self.update()
+
+    def _place_robot_view(self, markers, labels, compass_box, angle):
+        view = self.robot_view
+        width, height = view.width(), view.height()
+        left, top = MARGIN_X + 6, MARGIN_Y + 6
+        right_inset = 7
+        # A turned map has no bottom tick numbers to reserve room for.
+        bottom_inset = top if abs(angle) <= UPRIGHT else 10
+        right = self.width() - right_inset - width
+        bottom = self.height() - bottom_inset - height
+        corners = ((right, top), (right, bottom), (left, top), (left, bottom))
+        area = QRectF(self.rect()).adjusted(left, top, -right_inset, -bottom_inset)
+        labels.append(compass_box)
+        if not self.indicator.isHidden():
+            labels.append(QRectF(self.indicator.geometry()).adjusted(-6, -6, 6, 6))
+        # Prefer the same corner to avoid jumping during pan/zoom. If all are occupied, give
+        # the map priority; the preview returns by itself as soon as a corner clears.
+        for corner in dict.fromkeys((self.robot_view_corner, 0, 1, 2, 3)):
+            x, y = corners[corner]
+            box = QRectF(x, y, width, height)
+            if not area.contains(box) or any(box.intersects(r) for r in labels):
+                continue
+            near = box.adjusted(-14, -14, 14, 14)
+            if any(near.contains(mark) for mark in markers):
+                continue
+            self.robot_view_corner = corner
+            if x != view.x() or y != view.y():
+                view.move(x, y)
+            view.set_map_angle(angle)
+            view.show()
+            return
+        view.hide()
 
     def view_angle(self):
         """Rotation of the world on screen; only the live and arena maps can be turned."""
@@ -391,7 +432,7 @@ class RoutePlot(QWidget):
         if self.robot is not None:
             x, y, yaw = self.robot
             self.draw_heading(p, point(x, y), yaw + angle, '#e5f1fc')
-        markers = None if self.indicator.isHidden() else []
+        markers = [] if self.show_robot_view or not self.indicator.isHidden() else None
         self.draw_tracks(p, point, labels, markers)
         # Selected alert last so its pin sits on top of nearby ones.
         for row_id, event, rx, ry, yaw, px, py in sorted(
@@ -412,11 +453,14 @@ class RoutePlot(QWidget):
                 center = point(rx, ry)
                 self.draw_heading(p, center, yaw + angle, SCAN_COLOR)
                 labels.append((f'B2 at #{event}', center + QPointF(12, 20), SCAN_COLOR, KEEP))
-        self.draw_labels(p, labels)
-        if compass:
-            self.draw_compass(p, angle)
-        if markers is not None:
+        label_boxes = self.draw_labels(p, labels)
+        compass_box = self.draw_compass(p, angle) if compass else QRectF()
+        if not self.indicator.isHidden():
             self._place_indicator(markers, compass)
+        if self.show_robot_view:
+            if self.robot is not None:
+                markers.append(point(*self.robot[:2]))
+            self._place_robot_view(markers, label_boxes, compass_box, angle)
 
     def draw_compass(self, p, angle):
         """Which way the map's north (+y) and east (+x) point on the turned screen."""
@@ -439,9 +483,11 @@ class RoutePlot(QWidget):
         text = self.rotation.text()
         p.setPen(Qt.NoPen)
         p.setBrush(LABEL_BG)
-        p.drawRoundedRect(label_rect(p.fontMetrics(), text, anchor), 3, 3)
+        chip = label_rect(p.fontMetrics(), text, anchor)
+        p.drawRoundedRect(chip, 3, 3)
         p.setPen(QColor('#a6b7c8'))
         p.drawText(anchor, text)
+        return chip.united(QRectF(c.x() - 42, c.y() - 47, 94, 92))
 
     def draw_tracks(self, p, point, labels, markers):
         """Live people as dots with the path each has walked; a lost one's path fades out."""
@@ -483,6 +529,7 @@ class RoutePlot(QWidget):
             p.drawRoundedRect(rect, 3, 3)
             p.setPen(QColor(color))
             p.drawText(anchor, text)
+        return placed
 
     @staticmethod
     def draw_heading(p, center, yaw, color):

@@ -7,6 +7,7 @@ setup(
     name=package_name,
     version='0.3.0',
     packages=[package_name],
+    package_data={package_name: ['assets/b2_lowpoly.npz', 'assets/LICENSE.unitree_b2']},
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
@@ -28,7 +29,7 @@ setup(
     maintainer_email='rigsa@example.com',
     description=('RIGSA alpha demo: Unitree B2 (unitree_mujoco) detects people with simulated '
                  'mmWave radar, alerts stored in PostgreSQL'),
-    license='MIT',
+    license='MIT AND BSD-3-Clause',
     entry_points={
         'console_scripts': [
             'site = rigsa_alpha.site_node:main',

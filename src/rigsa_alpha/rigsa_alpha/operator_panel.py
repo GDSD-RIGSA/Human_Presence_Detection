@@ -31,6 +31,8 @@ from rigsa_alpha.motion_state import MotionTracker, describe
 from rigsa_alpha.obstacle_grid import ObstacleGrid
 from rigsa_alpha.radar_plot import STALE_S, RadarPlot, radar_xy
 from rigsa_alpha.recording_tab import RecordingTab
+from rigsa_alpha.robot_view import (STALE_NS as ROBOT_STALE_NS, Frame as RobotFrame, RobotView,
+                                    rotate_xy, sport_sample, tf_sample)
 from rigsa_alpha.route_plot import RoutePlot
 from rigsa_alpha.settings_tab import SettingsTab
 from rigsa_alpha.track_paths import TrackPaths
@@ -105,6 +107,7 @@ class OperatorPanel(QWidget):
             self.live_clouds = deque(maxlen=32)
             self.live_cloud_ns = self.live_pose_ns = 0
             self.motion = MotionTracker()
+            self.pending_sport = self.robot_sport = self.robot_tf = None
             self.clutter_tag, self.clutter_ns = None, 0
             node.create_subscription(TwistStamped, VELOCITY_TOPIC, self.on_base_velocity,
                                      qos_profile_sensor_data)
@@ -140,6 +143,7 @@ class OperatorPanel(QWidget):
         if real_b2:
             self.route_plot.observed = deque(maxlen=4000)
             self.route_plot.indicator.show()
+            self.route_plot.robot_view = RobotView(self.route_plot)
         scope = QVBoxLayout(radar_page)
         title = QLabel('Radar view · live track positions')
         title.setFont(QFont('Sans', 14, QFont.Bold))
@@ -196,9 +200,23 @@ class OperatorPanel(QWidget):
         drive_bar.addWidget(follow)
         for button in (self.rotate_left, self.rotate_right, self.north_up, self.heading_up):
             drive_bar.addWidget(button)
-        drive_bar.addWidget(controls, 1)
+        if real_b2:
+            drive_bar.addStretch(1)
+        else:
+            drive_bar.addWidget(controls, 1)
         self.drive_tools.setVisible(real_b2)
         route_layout.addWidget(self.drive_tools)
+        if real_b2:
+            map_details = QHBoxLayout()
+            map_details.addWidget(controls, 1)
+            self.robot_view_toggle = QPushButton('3D B2')
+            self.robot_view_toggle.setToolTip('Show or hide the B2 posture and motion preview')
+            self.robot_view_toggle.setCheckable(True)
+            self.robot_view_toggle.setChecked(True)
+            self.robot_view_toggle.toggled.connect(self.route_plot.set_robot_view_visible)
+            self.route_plot.set_robot_view_visible(True)
+            map_details.addWidget(self.robot_view_toggle, 0, Qt.AlignTop)
+            route_layout.addLayout(map_details)
         route_layout.addWidget(route_legend)
         self.obstacle_status = QLabel()
         self.obstacle_status.setWordWrap(True)
@@ -225,7 +243,7 @@ class OperatorPanel(QWidget):
         self.recording = self.connection = self.settings = None
         if real_b2:
             self.views.addTab(self.route_page, 'Live B2')
-            self.recording = RecordingTab(node)
+            self.recording = RecordingTab(node, on_sport_state=self.on_sport_state)
             self.views.addTab(self.recording, 'Recording')
             b2_root = session_root() if b2_root is None else b2_root
             self.connection = ConnectionTab(b2_root, self.recording)
@@ -510,13 +528,42 @@ class OperatorPanel(QWidget):
         if sample is not None:
             self.motion.on_velocity(*sample)
 
+    def on_sport_state(self, msg):
+        # The relay publishes the raw robot stamp, which is not on the panel's clock.
+        self.pending_sport = self.node.get_clock().now().nanoseconds, msg
+
     def refresh_motion(self, now):
         reading = self.motion.update(now)
-        robot = self.route_plot.robot
+        plot = self.route_plot
+        yaw = None if plot.robot is None else plot.robot[2]
         clutter_removal_on = (self.clutter_tag == 1.0
                               and abs(now - self.clutter_ns) <= CLUTTER_MAX_AGE_NS)
-        self.route_plot.indicator.show_motion(describe(
-            reading, None if robot is None else robot[2], clutter_removal_on))
+        plot.indicator.show_motion(describe(reading, yaw, clutter_removal_on))
+        if plot.show_robot_view and self.views.currentWidget() is self.route_page:
+            self.refresh_robot_view(now, yaw, reading)
+
+    def refresh_robot_view(self, now, yaw, reading):
+        if self.pending_sport is not None:
+            stamp, msg = self.pending_sport
+            self.pending_sport = None
+            sample = sport_sample(msg)
+            if sample is not None:
+                self.robot_sport = stamp, sample, (msg.velocity[0], msg.velocity[1], msg.yaw_speed)
+        vx, vy, turn = reading.vx, reading.vy, reading.yaw_rate
+        source = self.robot_sport or self.robot_tf
+        if source is not None:
+            stamp, sample = source[:2]
+            stale = abs(now - stamp) > ROBOT_STALE_NS
+            yaw = sample.yaw if yaw is None else yaw
+            if self.robot_sport is not None and not stale:
+                bx, by, wz = self.robot_sport[2]
+                if all(map(math.isfinite, (bx, by, wz))):
+                    vx, vy = rotate_xy(bx, by, yaw)
+                    turn = wz
+        else:
+            sample, yaw, stale = None, 0., False
+        self.route_plot.robot_view.set_frame(
+            RobotFrame(sample, yaw, vx, vy, turn, reading.state, stale))
 
     def on_raw_toggle(self, checked):
         if not checked:
@@ -628,6 +675,7 @@ class OperatorPanel(QWidget):
         elif stamp != self.live_pose_ns:
             p = tf.transform.translation
             pose = p.x, p.y, quat_to_yaw(tf.transform.rotation)
+            self.robot_tf = stamp, tf_sample(tf.transform.rotation, pose[2])
             if (self.park_anchor is None or not 0 < stamp - self.live_pose_ns <= LIVE_MAX_AGE_NS
                     or _outside_park(pose, self.park_anchor)):
                 self.park_anchor, self.park_since = pose, stamp

@@ -59,7 +59,8 @@ def _tools_dir():
 
 
 class RecordingTab(QWidget):
-    def __init__(self, node, *, root=None, raw=None, process_factory=QProcess):
+    def __init__(self, node, *, root=None, raw=None, process_factory=QProcess,
+                 on_sport_state=None):
         super().__init__()
         self.root = bag_root() if root is None else root
         self.raw_enabled = os.environ.get('RECORD_RAW_STATE') == '1' if raw is None else raw
@@ -100,9 +101,14 @@ class RecordingTab(QWidget):
         except ImportError:
             self.state_subscribed = False
         else:
+            def sport_state(msg):
+                self.observe(STATE_TOPIC)
+                if on_sport_state is not None:
+                    on_sport_state(msg)
+
             self.state_subscribed = True
-            node.create_subscription(SportModeState, STATE_TOPIC,
-                                     lambda _: self.observe(STATE_TOPIC), qos_profile_sensor_data)
+            node.create_subscription(SportModeState, STATE_TOPIC, sport_state,
+                                     qos_profile_sensor_data)
         self._build()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)

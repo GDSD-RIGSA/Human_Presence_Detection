@@ -1,9 +1,10 @@
-"""Live B2 map: rotation (heading up and manual) and the motion indicator.
+"""Live B2 map: rotation, motion indicator and 3D robot preview.
 
 Runs the real Qt widgets with the offscreen platform. Skipped where Qt is not installed.
 """
 import math
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -14,12 +15,16 @@ pytest.importorskip('python_qt_binding.QtWidgets')
 from geometry_msgs.msg import TwistStamped  # noqa: E402
 from python_qt_binding.QtCore import QPoint, QPointF, Qt  # noqa: E402
 from python_qt_binding.QtGui import QImage, QPainter  # noqa: E402
+from python_qt_binding.QtTest import QSignalSpy  # noqa: E402
 from python_qt_binding.QtWidgets import QApplication, QWidget  # noqa: E402
 from rclpy.time import Time  # noqa: E402
 from rigsa_alpha.common import CLOUD_FIELDS, make_cloud, make_tf, yaw_quat  # noqa: E402
 from rigsa_alpha.event_store import EventStore  # noqa: E402
+from rigsa_alpha.field_recording import STATE_TOPIC  # noqa: E402
 from rigsa_alpha.motion_state import HINT_MOVING, HINT_PARKED, HINT_STANDING  # noqa: E402
 from rigsa_alpha.operator_panel import OperatorPanel  # noqa: E402
+from rigsa_alpha.robot_view import (COS_EL, SCALE, SIN_EL, STANDING_HEIGHT, WIDTH,  # noqa: E402
+                                    Frame, RobotView, Sample)
 from rigsa_alpha.route_plot import (HEADING_DEADBAND, MARGIN_X, MARGIN_Y,  # noqa: E402
                                     RoutePlot, ViewRotation)
 
@@ -394,17 +399,25 @@ class Live:
 
 
 @pytest.fixture
-def live(qapp, tmp_path, monkeypatch):
+def live(qapp, tmp_path, monkeypatch, request):
+    unitree = getattr(request, 'param', None)
+    if unitree is not None:
+        monkeypatch.setitem(sys.modules, 'unitree_go', SimpleNamespace() if unitree else None)
+        monkeypatch.setitem(sys.modules, 'unitree_go.msg',
+                            SimpleNamespace(SportModeState=SimpleNamespace) if unitree else None)
     monkeypatch.setenv('BAG_DIR', str(tmp_path / 'bags'))
     monkeypatch.setattr(QApplication, 'beep', staticmethod(lambda: None))
     store = EventStore('host=127.0.0.1 port=1 connect_timeout=1', str(tmp_path / 'events.db'))
     clock = SimpleNamespace(ns=100_000_000_000)
+    subscriptions = {}
     node = SimpleNamespace(
         create_publisher=lambda *a, **k: SimpleNamespace(publish=lambda m: None),
-        create_subscription=lambda *a, **k: None,
+        create_subscription=lambda _, name, callback, qos: subscriptions.update({name: callback}),
         get_clock=lambda: SimpleNamespace(now=lambda: Time(nanoseconds=clock.ns)))
     panel = OperatorPanel(node, store, 'alice', real_b2=True, continuous=True, b2_root=tmp_path)
-    yield Live(panel, clock)
+    sim = Live(panel, clock)
+    sim.subscriptions = subscriptions
+    yield sim
     panel.close()
     store.close()
 
@@ -663,3 +676,186 @@ def test_the_velocity_feed_is_not_touched_by_the_ui_and_the_ui_only_changes_on_c
         live.panel.refresh_live_view()
     assert len(shown) == 20 and texts == []
     assert len(live.panel.motion.poses) < 20
+
+
+def _preview_image(widget):
+    # The mesh is rendered on a worker; wait for its result before comparing pixels.
+    spy = QSignalSpy(widget._mesh_result.ready)
+    first = widget.grab().toImage()
+    if not widget._mesh_pending:
+        return first
+    while widget._mesh_pending:
+        seen = len(spy)
+        QApplication.processEvents()
+        if widget._mesh_pending and len(spy) == seen:
+            assert spy.wait(1000)
+    return widget.grab().toImage()
+
+
+def test_b2_load_threshold_tints_the_rendered_feet(qapp):
+    widget = RobotView(None)
+    sample = Sample(.5, 0., 0., .52, forces=(20, 19, 19, 20))
+    widget.set_frame(Frame(sample, sample.yaw, 0., 0., 0., 'PARKED', False))
+    image = _preview_image(widget)
+    colors = [pixel(image, QPointF(x, y)) for y in range(80, 127) for x in range(45, 165)]
+    assert any(g > r + 20 and g > b + 20 for r, g, b in colors)
+    assert any(r > g + 15 and g > b + 20 for r, g, b in colors)
+    widget.close()
+
+
+def _body_highlight(image):
+    return max(min(pixel(image, QPointF(x, y))) for x in range(72, 136) for y in range(45, 78))
+
+
+def test_preview_keeps_mesh_on_first_show_and_through_view_changes(live, monkeypatch):
+    panel, plot = live.panel, live.panel.route_plot
+    view = plot.robot_view
+    monkeypatch.setattr('rigsa_alpha.robot_view.time',
+                        SimpleNamespace(monotonic_ns=lambda: live.clock.ns))
+    # Do not let a worker finish. Each grab must show a robot immediately, even when
+    # a real render would still be waiting on the event loop or on the thread pool.
+    view._mesh_start.timeout.disconnect()
+    live.yaw = .55
+    live.tick(.1)
+    panel.show()
+
+    def visible_mesh():
+        live.clock.ns += 100_000_000
+        plot.grab()
+        assert view.isVisible()
+        assert _body_highlight(view.grab().toImage()) > 120
+
+    visible_mesh()
+    panel.heading_up.click()
+    visible_mesh()
+    panel.robot_view_toggle.click()
+    panel.robot_view_toggle.click()
+    panel.resize(panel.width() + 120, panel.height() + 40)
+    visible_mesh()
+    monkeypatch.setattr(view, 'devicePixelRatioF', lambda: 2.)
+    visible_mesh()
+
+
+@pytest.mark.parametrize('live', [True], indirect=True)
+def test_recorded_health_and_body_telemetry_stales_even_if_tf_is_live(live, qapp, monkeypatch):
+    # crowd_walking_raw +184.895 s: the relay's raw recording has real tilt and velocity,
+    # but no populated foot fields. A fresh packet must not be discarded with those fields.
+    packet = SimpleNamespace(
+        imu_state=SimpleNamespace(rpy=(.0184026, .0225165, .558175)),
+        body_height=.5302827, mode=18, gait_type=1, foot_position_body=(0.,) * 12,
+        foot_force=(0,) * 4, velocity=(-.3662523, -.0812342, .0341775), yaw_speed=-.0788296)
+    monkeypatch.setattr('rigsa_alpha.robot_view.time',
+                        SimpleNamespace(monotonic_ns=lambda: live.clock.ns))
+    panel, plot = live.panel, live.panel.route_plot
+    panel.show()
+    live.yaw = packet.imu_state.rpy[2]
+    live.tick(.1)
+    live.subscriptions[STATE_TOPIC](packet)
+    panel.refresh_live_view()
+    qapp.processEvents()
+    view = plot.robot_view
+    assert (view.frame.sample.roll, view.frame.sample.pitch) == pytest.approx(
+        packet.imu_state.rpy[:2])
+    assert view.frame.sample.height == pytest.approx(packet.body_height)
+    assert view.frame.sample.q is None and not view.frame.sample.forces
+    assert not view.frame.stale
+    fresh = _body_highlight(_preview_image(view))
+    assert fresh > 120                     # the actual shell painted over the dark card
+    live.tick(1.0)
+    assert not view.frame.stale
+    live.tick(.1)
+    assert plot.robot is not None and view.frame.stale
+    stale = _preview_image(view)
+    assert 60 < _body_highlight(stale) < fresh - 10
+
+
+@pytest.mark.parametrize('live', [False], indirect=True)
+def test_no_unitree_messages_still_shows_tf_tilt_and_velocity_without_animating_legs(live):
+    panel = live.panel
+    assert not panel.recording.state_subscribed and STATE_TOPIC not in live.subscriptions
+    live.tick(.2, vx=.35, vy=.24, wz=.4)
+    stamp = Time(nanoseconds=live.clock.ns + 1).to_msg()
+    r = .22
+    panel.tf_buffer.set_transform(make_tf(
+        stamp, 'map', 'base_link', (live.x, live.y, 0), (math.sin(r / 2), 0, 0, math.cos(r / 2))),
+        'test')
+    live.clock.ns += 1
+    panel.refresh_live_view()
+    frame = panel.route_plot.robot_view.frame
+    assert (frame.vx, frame.vy, frame.turn) == pytest.approx((.35, .24, .4))
+    assert frame.sample.roll == pytest.approx(r)
+    assert frame.sample.height is None and frame.sample.q is None
+    assert not frame.stale
+
+
+def test_preview_nose_follows_manual_and_heading_up_rotations(live, qapp, monkeypatch):
+    panel, plot = live.panel, live.panel.route_plot
+    monkeypatch.setattr('rigsa_alpha.robot_view.time',
+                        SimpleNamespace(monotonic_ns=lambda: live.clock.ns))
+    panel.show()
+    live.yaw = math.radians(30)
+    live.tick(.1)
+
+    def lidar_pixels(image, yaw):
+        # The lidar is the raised dark assembly at +.34218 m along the MJCF body's nose.
+        x = WIDTH / 2 + SCALE * .34218 * math.cos(yaw)
+        y = 94 - SCALE * (COS_EL * (STANDING_HEIGHT + .20) + SIN_EL * .34218 * math.sin(yaw))
+        return sum(8 < r == g == b < 56 for r, g, b in (
+            pixel(image, QPointF(round(x) + i, round(y) + j))
+            for i in range(-4, 5) for j in range(-3, 4)))
+
+    for button in (None, panel.rotate_left, panel.heading_up, panel.rotate_right, panel.north_up):
+        if button is not None:
+            button.click()
+        live.clock.ns += 100_000_000
+        qapp.processEvents()
+        image = _preview_image(plot.robot_view)
+        view = plot.view_transform()
+        anchor = view.point(0, 0)
+        arrow = view.point(math.cos(live.yaw), math.sin(live.yaw)) - anchor
+        heading = math.atan2(-arrow.y(), arrow.x())
+        front, back = lidar_pixels(image, heading), lidar_pixels(image, heading + math.pi)
+        assert front >= 8 and front > back
+
+
+def test_preview_clears_the_badge_compass_controls_and_person_marker(live, qapp):
+    panel, plot = live.panel, live.panel.route_plot
+    panel.show()
+    panel.heading_up.click()
+    qapp.processEvents()
+    view = plot.robot_view
+    assert view.isVisible() and view.testAttribute(Qt.WA_TransparentForMouseEvents)
+    box = view.geometry()
+    assert not box.intersects(plot.indicator.geometry())
+    assert box.left() > MARGIN_X + 160  # compass and its heading-up label are on the left
+    assert panel.route_page.mapFromGlobal(view.mapToGlobal(view.rect().bottomRight())).y() < (
+        panel.drive_tools.y())
+    x, y = plot.view_transform().world(box.center().x(), box.center().y())
+    plot.events = ((7, 1, None, None, None, x, y),)
+    plot.selected_event = 7
+    image = plot.grab().toImage()
+    assert drawn(image, at(plot, x, y), PINK)
+    assert not view.isVisible() or not view.geometry().contains(box.center())
+    panel.robot_view_toggle.click()
+    assert not view.isVisible()
+    plot.events = ()
+    panel.robot_view_toggle.click()
+    qapp.processEvents()
+    assert view.isVisible()
+
+
+def test_preview_stays_visible_when_a_track_label_reaches_into_the_top_right_corner(live, qapp):
+    panel, plot = live.panel, live.panel.route_plot
+    live.tick(.1)
+    panel.heading_up.click()
+    panel.show()
+    qapp.processEvents()
+    view = plot.robot_view
+    assert view.isVisible()
+    first = view.geometry()
+    x, y = plot.view_transform().world(first.left() - 24, first.center().y())
+    plot.events = ((7, 123, None, None, None, x, y),)
+    plot.selected_event = 7
+    plot.grab()
+    assert view.isVisible() and view.geometry().top() > first.top()
+    assert not view.geometry().intersects(plot.indicator.geometry())

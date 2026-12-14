@@ -129,7 +129,39 @@ The panel opens on **Live B2**. Each tab answers one question:
     odometry pose; with neither (older than 0.5 s) it shows grey *Motion
     unknown*. Moving or turning starts at 0.10 m/s or 0.10 rad/s and holds
     down to 0.05; one moving state replaces another after 0.6 s.
+  - *3D B2* shows the robot's tilt, reported body height and Unitree's B2
+    model in a map corner. The front lidar follows the map arrow in every
+    rotation mode. A blue ground arrow shows travel; an orange arc shows a
+    turn. Mode and gait are shown as numbers when their meaning is not known.
+    **Legs: standing pose (no joint data)** means the legs show a reference
+    stance, not the robot's current joint positions. When the robot reports
+    foot loads, green means at least 20 in its telemetry units and amber
+    means below that threshold. Use the colours as a glance aid, not a
+    balance warning. Without the Unitree feed, odometry and velocity still
+    update the preview but height is not shown. **Stale** greys out the last
+    pose after 1 s without an update. The view moves or temporarily clears
+    itself if its corners are occupied. Use **3D B2** to hide or show it.
 - **Radar** and **Recording** are as before.
+
+### Regenerate the 3D preview model
+
+The preview ships a reduced copy of the
+[Unitree MuJoCo B2 model](https://github.com/unitreerobotics/unitree_mujoco/tree/1eb6642e3f3fdfb7fb13a9794fd6a2dd93ea0e7d/unitree_robots/b2)
+under [Unitree's BSD-3-Clause license](../src/rigsa_alpha/rigsa_alpha/assets/LICENSE.unitree_b2).
+In a separate Python environment, install `numpy`, `Pillow`, `trimesh==4.6.13` and
+`fast-simplification==0.1.12`, then run from the RIGSA repo root:
+
+```sh
+python src/rigsa_alpha/tools/build_b2_model.py \
+  /path/to/unitree_mujoco/unitree_robots/b2/b2.xml \
+  src/rigsa_alpha/rigsa_alpha/assets/b2_lowpoly.npz
+```
+
+Use the upstream revision linked above and retain its license beside the asset.
+The B2 MJCF's `home` key folds the legs, so the preview uses the standing
+joint angles from Unitree's
+[`UNITREE_B2_CFG`](https://github.com/unitreerobotics/unitree_rl_lab/blob/main/source/unitree_rl_lab/unitree_rl_lab/assets/robots/unitree.py).
+The panel does not need MuJoCo or mesh-building tools.
 
 ## Field defaults at a glance
 
