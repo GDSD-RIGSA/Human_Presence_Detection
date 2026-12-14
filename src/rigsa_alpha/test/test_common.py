@@ -113,9 +113,12 @@ def test_transform_matrix_rotation_part_is_orthonormal():
 
 # ------------------------------------------------------------------------ read_cloud
 
-def test_read_cloud_returns_the_xyz_columns():
+@pytest.mark.parametrize('strided', [False, True])
+def test_read_cloud_returns_the_xyz_columns(strided):
     # Arrange
     pts = np.array([[1, 2, 3, 20, 0.5], [4, 5, 6, 30, -0.5]], dtype=np.float32)
+    if strided:
+        pts = np.repeat(pts, 2, axis=1)[:, ::2]
     # Act
     xyz = read_cloud(make_cloud(pts, Time()))
     # Assert

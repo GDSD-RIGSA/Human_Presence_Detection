@@ -24,11 +24,15 @@ CREATE TABLE IF NOT EXISTS operator_actions (id INTEGER PRIMARY KEY AUTOINCREMEN
     alert_id INTEGER NOT NULL REFERENCES alerts(id),
     action TEXT NOT NULL CHECK (action IN ('ack', 'false_alarm')), acted_at TEXT NOT NULL,
     operator TEXT);
+CREATE TABLE IF NOT EXISTS alert_paths (alert_id INTEGER PRIMARY KEY REFERENCES alerts(id),
+    points TEXT NOT NULL, n_points INTEGER NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS alerts_detected_at ON alerts (detected_at DESC);
 '''
 
 DEFAULT_DSN = 'host=localhost port=5432 dbname=rigsa user=rigsa password=rigsa'
 DEFAULT_SQLITE = os.path.expanduser('~/.ros/rigsa_alpha_events.db')
+RECENT_COLUMNS = ('id, run_id, event_no, track_id, detected_at, distance_m, bearing_deg, '
+                  'status, robot_x, robot_y, robot_yaw, x_m, y_m')
 POSITION_STATUSES = ('ok', 'no_robot_pose', 'missing')
 ACTIONS = ('ack', 'false_alarm')
 ALERT_COLUMNS = ('id', 'run_id', 'event_no', 'track_id', 'detected_at', 'stored_at', 'x_m',
@@ -256,9 +260,64 @@ class EventStore:
                             'FROM patrol_runs r LEFT JOIN alerts a ON a.run_id = r.id '
                             'GROUP BY r.id ORDER BY r.id DESC LIMIT %d' % int(limit), fetch=True)
 
+    def start_new_run(self, old_run_id, source, notes=None):
+        """Open the next patrol run and close the old one; returns the new run id."""
+        run_id = self.start_run(source, notes)
+        try:
+            self.end_run(old_run_id)
+        except Exception:     # only the end time is missing; the new run is open
+            pass
+        return run_id
+
+    def set_path(self, run_id, event_no, points):
+        """
+        Store (replace) the path of an alerted person: points are (x, y, t) in the map frame,
+        or None where the track jumped and the line must break. False if there is no such alert.
+        """
+        rows = self.execute('SELECT id FROM alerts WHERE run_id = %s AND event_no = %s',
+                            (run_id, event_no), fetch=True)
+        if not rows:
+            return False
+        text = json.dumps([None if p is None else [round(p[0], 2), round(p[1], 2),
+                                                   round(p[2], 2)] for p in points],
+                          separators=(',', ':'))
+        self.execute('INSERT INTO alert_paths (alert_id, points, n_points, updated_at) '
+                     'VALUES (%s, %s, %s, %s) ON CONFLICT (alert_id) DO UPDATE SET '
+                     'points = excluded.points, n_points = excluded.n_points, '
+                     'updated_at = excluded.updated_at',
+                     (rows[0][0], text, sum(p is not None for p in points), self.now()))
+        return True
+
+    def _has_paths(self):
+        if self.backend == 'postgres':
+            sql = 'SELECT to_regclass(%s) IS NOT NULL'
+            args = ('alert_paths',)
+        else:
+            sql = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = %s"
+            args = ('alert_paths',)
+        return bool(self.execute(sql, args, fetch=True)[0][0])
+
+    def alert_path(self, alert_id):
+        """
+        The stored path of one alert row: a list of (x, y, t) and None (a break), or None when
+        none was stored (also in a database made before paths were kept).
+        """
+        if not self._has_paths():
+            return None
+        rows = self.execute('SELECT points FROM alert_paths WHERE alert_id = %s', (alert_id,),
+                            fetch=True)
+        if not rows:
+            return None
+        return [None if p is None else tuple(p) for p in json.loads(rows[0][0])]
+
+    def alert_by_event(self, run_id, event_no):
+        """One alert in the columns of recent_alerts, or None."""
+        rows = self.execute('SELECT %s FROM alerts WHERE run_id = %%s AND event_no = %%s'
+                            % RECENT_COLUMNS, (run_id, event_no), fetch=True)
+        return rows[0] if rows else None
+
     def recent_alerts(self, run_id=None, limit=12):
-        sql = ('SELECT id, run_id, event_no, track_id, detected_at, distance_m, bearing_deg, '
-               'status, robot_x, robot_y, robot_yaw, x_m, y_m FROM alerts')
+        sql = 'SELECT %s FROM alerts' % RECENT_COLUMNS
         args = ()
         if run_id is not None:
             sql += ' WHERE run_id = %s'
@@ -318,6 +377,67 @@ class BufferedWriter:
         self.db_ok = True
         self.last_error = None
         self.stored = self.rejected = self.dropped = self.duplicates = 0
+        self.paths = {}      # event number -> latest path not yet stored
+        self.unknown = set()  # events whose path found no alert row; their paths are not kept
+
+    def new_run(self, source, notes=None):
+        """
+        Switch to the next patrol run once everything for the current one is stored.
+
+        Returns (log lines, new run id or None when refused).
+        """
+        logs = self.flush(force=True) + self.flush_paths(force=True)
+        if self.pending or self.paths or not self.db_ok:
+            why = self.last_error or 'events are waiting to be saved'
+            return logs + [('error', 'New patrol run refused: the event log database is '
+                                     'unreachable (%s)' % why)], None
+        old = self.run_id
+        try:
+            self.run_id = self.store.start_new_run(old, source, notes)
+        except Exception as e:
+            if is_connection_error(e):
+                return logs + self._down(e, during='new run'), None
+            return logs + [('error', 'New patrol run failed: %s'
+                            % (str(e).strip().splitlines() or [type(e).__name__])[0])], None
+        self.unknown.clear()
+        return logs + [('info', 'Patrol run %d started by the operator; run %d kept in the '
+                                'database' % (self.run_id, old))], self.run_id
+
+    def submit_paths(self, paths):
+        """Queue the latest path of alerted people (event number -> points) and store them."""
+        for event, points in paths.items():
+            if event not in self.unknown:
+                self.paths[event] = points
+        return self.flush_paths()
+
+    def flush_paths(self, force=False):
+        if not self.paths or self.pending:     # paths go after the alerts they belong to
+            return []
+        if not self.db_ok and not force and self.clock() < self.next_try:
+            return []
+        logs = []
+        if not self.db_ok or not self.store.connected():
+            try:
+                self.store.reconnect()
+            except Exception as e:
+                return self._down(e, during='reconnect')
+        for event in tuple(self.paths):
+            try:
+                stored = self.store.set_path(self.run_id, event, self.paths[event])
+            except Exception as e:
+                if is_connection_error(e):
+                    return logs + self._down(e, during='path write')
+                del self.paths[event]
+                logs.append(('error', 'Database refused the path of alert %d: %s'
+                             % (event, (str(e).strip().splitlines() or [type(e).__name__])[0])))
+                continue
+            del self.paths[event]
+            self.db_ok, self.last_error = True, None
+            if not stored:
+                self.unknown.add(event)
+                logs.append(('warn', 'Path of alert %d not stored: the alert is not in run %d'
+                             % (event, self.run_id)))
+        return logs
 
     def submit_alert(self, a):
         try:

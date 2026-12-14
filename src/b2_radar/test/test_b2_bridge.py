@@ -322,6 +322,112 @@ def test_status_before_any_data_has_no_height():
     assert json.loads(node.status[0].data) == dict(robot='no data', height_m=None)
 
 
+def test_live_pose_reports_forward_velocity_in_the_rotated_odometry_frame(capsys, monkeypatch):
+    from b2_radar import b2_live_pose
+
+    recv_ns = 101_000_000_000
+    monkeypatch.setattr(b2_live_pose.time, 'time_ns', lambda: recv_ns)
+    tap = SimpleNamespace(last_ns=0, seq=0, min_dt_ns=0, max_pos=1000, include_sport_state=False)
+    state = SimpleNamespace(position=(1.0, -2.0, 0.3), velocity=(1.4, -0.5, 0.0), yaw_speed=1.2,
+                            imu_state=SimpleNamespace(quaternion=wxyz_yaw(math.pi / 2)),
+                            stamp=Time())
+    b2_live_pose.Tap.on_state(tap, state)
+    transforms, twists = [], []
+    relay = SimpleNamespace(last_ns=0, sent=0, max_age_ns=0, max_future_ns=0, zero_z=False,
+                            get_logger=FakeLogger, state_pub=None,
+                            tf=SimpleNamespace(sendTransform=transforms.append),
+                            velocity_pub=SimpleNamespace(publish=twists.append))
+    b2_live_pose.Relay.relay_line(relay, capsys.readouterr().out)
+
+    [pose], [motion] = transforms, twists
+    assert pose.header == motion.header
+    assert motion.header.stamp == Time(sec=101)
+    assert (motion.twist.linear.x, motion.twist.linear.y) == pytest.approx((0.5, 1.4))
+    assert motion.twist.angular.z == pytest.approx(1.2)
+
+
+# Consecutive /sportmodestate messages recorded from the real B2 on 2026-12-11 (crowd_walking_raw,
+# 0.1 s apart): (seconds, position x y, IMU quaternion w x y z, body velocity vx vy, yaw_speed).
+# Walking backwards at 0.4 m/s with the body yawed 33 deg CCW: the odometry position moves along
+# yaw + 180 deg (-145 deg), so velocity is in the body frame, not the odometry frame.
+RECORDED_BACKING_UP = (
+    (184.798, (1.66852, 0.33413), (-0.960767, -0.002336, -0.004972, -0.277302), (-0.189, -0.0735)),
+    (184.903, (1.64856, 0.30979), (-0.961309, -0.004884, -0.013093, -0.275117), (-0.4869, 0.1466)),
+    (185.006, (1.60974, 0.27981), (-0.959825, -0.006207, -0.003491, -0.28051), (-0.5634, 0.0191)),
+    (185.114, (1.57408, 0.25226), (-0.95877, -0.00666, -0.004391, -0.284072), (-0.4614, -0.0301)),
+    (185.215, (1.52922, 0.2201), (-0.956427, -0.005189, -0.006061, -0.291863), (-0.5293, -0.0312)),
+    (185.32, (1.48828, 0.19232), (-0.956093, -0.000274, -0.004169, -0.293035), (-0.4002, 0.0741)),
+    (185.427, (1.45564, 0.17545), (-0.957413, 0.003918, -0.002429, -0.288687), (-0.3065, 0.0393)),
+    (185.527, (1.42911, 0.16493), (-0.958561, 0.006496, 0.001126, -0.284812), (-0.2792, 0.0644)))
+# Turning in place, CCW: (seconds, IMU quaternion, yaw_speed in rad/s).
+RECORDED_TURN = (
+    (174.507, (-0.990668, -0.002748, -0.00222, -0.136253), 0.326),
+    (174.608, (-0.987632, -0.005776, -0.004795, -0.15661), 0.4868),
+    (174.709, (-0.981847, -0.006713, -0.00378, -0.18952), 0.7638),
+    (174.816, (-0.974012, -0.004278, -0.004121, -0.226417), 0.6456),
+    (174.917, (-0.966408, -0.001452, -0.002006, -0.257003), 0.5657),
+    (175.018, (-0.963009, -0.002822, -0.000545, -0.269453), 0.1651),
+    (175.121, (-0.960577, -0.001812, -0.00212, -0.278), 0.1087))
+
+
+def relay_twists(monkeypatch, capsys, states):
+    """Pass SportModeState-like messages through the tap and relay; return its TwistStamped."""
+    from b2_radar import b2_live_pose
+
+    tap = SimpleNamespace(last_ns=0, seq=0, min_dt_ns=0, max_pos=1000, include_sport_state=False)
+    twists = []
+    relay = SimpleNamespace(last_ns=0, sent=0, max_age_ns=0, max_future_ns=0, zero_z=False,
+                            get_logger=FakeLogger, state_pub=None,
+                            tf=SimpleNamespace(sendTransform=lambda _: None),
+                            velocity_pub=SimpleNamespace(publish=twists.append))
+    for seconds, state in states:
+        monkeypatch.setattr(b2_live_pose.time, 'time_ns', lambda s=seconds: round(s * 1e9))
+        b2_live_pose.Tap.on_state(tap, state)
+        b2_live_pose.Relay.relay_line(relay, capsys.readouterr().out)
+    return twists
+
+
+def test_live_pose_velocity_follows_the_recorded_position_when_the_robot_backs_up_yawed(
+        monkeypatch, capsys):
+    states = [(t, SimpleNamespace(position=(*xy, 0.3), velocity=(*v, 0.0), yaw_speed=0.0,
+                                  imu_state=SimpleNamespace(quaternion=q), stamp=Time()))
+              for t, xy, q, v in RECORDED_BACKING_UP]
+    twists = relay_twists(monkeypatch, capsys, states)
+
+    moved = np.subtract(RECORDED_BACKING_UP[-1][1], RECORDED_BACKING_UP[0][1])
+    published = np.mean([(m.twist.linear.x, m.twist.linear.y) for m in twists], axis=0)
+    body = np.mean([v for *_, v in RECORDED_BACKING_UP], axis=0)   # what the robot reported
+
+    def heading_error(v):
+        error = math.atan2(v[1], v[0]) - math.atan2(moved[1], moved[0])
+        return abs(math.degrees((error + math.pi) % (2 * math.pi) - math.pi))
+
+    assert heading_error(published) < 10
+    assert heading_error(body) > 30           # the unrotated message would point the wrong way
+    # the same message, rotated, covers the recorded distance at the recorded speed
+    duration = RECORDED_BACKING_UP[-1][0] - RECORDED_BACKING_UP[0][0]
+    assert np.hypot(*published) * duration == pytest.approx(np.hypot(*moved), rel=0.25)
+
+
+def test_live_pose_yaw_rate_matches_the_recorded_counterclockwise_turn(monkeypatch, capsys):
+    states = [(t, SimpleNamespace(position=(1.1, 0.19, 0.3), velocity=(0.0, 0.0, 0.0),
+                                  yaw_speed=wz, imu_state=SimpleNamespace(quaternion=q),
+                                  stamp=Time()))
+              for t, q, wz in RECORDED_TURN]
+    twists = relay_twists(monkeypatch, capsys, states)
+
+    def yaw(q):
+        w, x, y, z = q
+        return math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+
+    turned = yaw(RECORDED_TURN[-1][1]) - yaw(RECORDED_TURN[0][1])
+    integral = sum((a.twist.angular.z + b.twist.angular.z) / 2 * (tb - ta)
+                   for (ta, *_), (tb, *_), a, b in zip(RECORDED_TURN, RECORDED_TURN[1:],
+                                                       twists, twists[1:]))
+    assert turned > 0.25                       # CCW turn: the heading grew
+    assert integral == pytest.approx(turned, rel=0.1)    # rad/s, positive = CCW, not reversed
+
+
 # ------------------------------------------------------------------------ construction
 
 def test_node_exits_with_a_hint_when_unitree_messages_are_missing():

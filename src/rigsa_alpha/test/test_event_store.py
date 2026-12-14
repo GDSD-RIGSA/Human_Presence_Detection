@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from rigsa_alpha.event_store import DEFAULT_DSN, BufferedWriter, EventStore, normalize_alert
+from rigsa_alpha.event_store import (DEFAULT_DSN, SCHEMA_SQLITE, BufferedWriter, EventStore,
+                                     normalize_alert, schema_postgres)
 
 try:
     import psycopg2
@@ -13,7 +14,7 @@ try:
     CONNECT_ERRORS = (psycopg2.OperationalError,)
 except ImportError:   # psycopg2 missing: only the SQLite side can run
     CONSTRAINT_ERRORS = (sqlite3.IntegrityError,)
-    CONNECT_ERRORS = ()
+    CONNECT_ERRORS = (ImportError,)   # without psycopg2, fallback=False fails on the import
 
 PG_DSN = os.environ.get('RIGSA_TEST_DSN', DEFAULT_DSN)
 TEST_SCHEMA = 'rigsa_test'
@@ -327,3 +328,151 @@ def test_old_sqlite_file_is_set_aside(tmp_path):
     run = s.start_run('sim')
     s.add_alert(run, alert(1, x=None))
     assert (tmp_path / 'old.db.v03.bak').exists()
+
+
+# ------------------------------------------------------------------ patrol runs and paths
+
+WALK = [(0.0, 0.0, 100.0), (0.5, 0.0, 101.0), None, (5.0, 5.0, 103.0), (5.5, 5.0, 104.0)]
+
+
+def test_a_new_run_opens_the_next_run_and_keeps_the_old_one(store):
+    # Arrange: run 1 with an alert
+    run = store.start_run('real_b2')
+    w = BufferedWriter(store, run)
+    w.submit_alert(alert(1))
+    # Act
+    logs, new = w.new_run('real_b2')
+    w.submit_alert(alert(2, track='P2'))
+    # Assert: the next id, written to by the same writer from now on; the old run is closed
+    assert new == run + 1 == w.run_id == store.latest_run()
+    assert any('Patrol run %d started' % new in text for _level, text in logs)
+    assert [a['event_no'] for a in store.find_alerts(run_id=run)] == [1]
+    assert [a['event_no'] for a in store.find_alerts(run_id=new)] == [2]
+    ended = {r[0]: r[2] for r in store.runs()}
+    assert ended[run] is not None and ended[new] is None
+
+
+def test_a_new_run_is_refused_while_events_wait_for_the_database(store, monkeypatch):
+    # Arrange: the database goes down with an alert unsaved
+    run = store.start_run('real_b2')
+    w = BufferedWriter(store, run, clock=Clock())
+    with monkeypatch.context() as m:
+        break_database(store, m)
+        w.submit_alert(alert(1))
+        # Act
+        logs, new = w.new_run('real_b2')
+    # Assert: nothing changed; the alert is still waiting for its own run
+    assert new is None and w.run_id == run and len(w.pending) == 1
+    assert any(level == 'error' and 'refused' in text for level, text in logs)
+
+
+def test_the_stored_path_round_trips_with_its_breaks_and_is_replaced(store):
+    # Arrange
+    run = store.start_run('real_b2')
+    row = store.add_alert(run, alert(1))
+    assert store.alert_path(row) is None          # an alert without a path is fine
+    # Act
+    assert store.set_path(run, 1, WALK[:2])
+    assert store.set_path(run, 1, WALK)
+    # Assert: one stored path per alert, the latest; None marks the break
+    assert store.alert_path(row) == [(0.0, 0.0, 100.0), (0.5, 0.0, 101.0), None,
+                                     (5.0, 5.0, 103.0), (5.5, 5.0, 104.0)]
+    assert store.execute('SELECT COUNT(*), MAX(n_points) FROM alert_paths',
+                         fetch=True) == [(1, 4)]
+
+
+def test_a_path_for_an_alert_that_is_not_stored_is_refused(store):
+    run = store.start_run('real_b2')
+    assert store.set_path(run, 9, WALK) is False
+
+
+def test_the_same_event_number_in_two_runs_keeps_two_paths(store):
+    # Arrange
+    r1 = store.start_run('real_b2')
+    first = store.add_alert(r1, alert(1))
+    r2 = store.start_new_run(r1, 'real_b2')
+    second = store.add_alert(r2, alert(1))
+    # Act
+    store.set_path(r1, 1, WALK[:2])
+    store.set_path(r2, 1, WALK[3:])
+    # Assert
+    assert [p[0] for p in store.alert_path(first)] == [0.0, 0.5]
+    assert [p[0] for p in store.alert_path(second)] == [5.0, 5.5]
+
+
+def test_a_database_made_before_paths_were_kept_is_migrated_and_old_rows_work(store):
+    # Arrange: take the path table away, as in a database made by an older version
+    run = store.start_run('real_b2')
+    row = store.add_alert(run, alert(1))
+    store.execute('DROP TABLE alert_paths')
+    # Act / Assert: reading works (no path), writing needs the table
+    assert store.alert_path(row) is None
+    # Act: the new version opens the database and applies its schema
+    if store.backend == 'postgres':
+        store.execute(schema_postgres())
+    else:
+        store.conn.executescript(SCHEMA_SQLITE)
+    # Assert: the old alert is untouched and can now get a path
+    assert [a['event_no'] for a in store.find_alerts(run_id=run)] == [1]
+    assert store.alert_path(row) is None
+    assert store.set_path(run, 1, WALK)
+    assert store.alert_path(row)[0] == (0.0, 0.0, 100.0)
+
+
+def test_a_panel_opening_an_old_sqlite_file_without_creating_tables_sees_no_path(tmp_path):
+    # Arrange: SQLite file of the previous schema (no alert_paths), as a panel reads it
+    path = str(tmp_path / 'previous.db')
+    old = EventStore('host=127.0.0.1 port=1 connect_timeout=1', path)
+    run = old.start_run('real_b2')
+    row = old.add_alert(run, alert(1))
+    old.execute('DROP TABLE alert_paths')
+    old.close()
+    # Act
+    panel_side = EventStore('host=127.0.0.1 port=1 connect_timeout=1', path, create=False)
+    try:
+        # Assert
+        assert panel_side.alert_path(row) is None
+        assert panel_side.alert_by_event(run, 1)[2] == 1
+    finally:
+        panel_side.close()
+
+
+def test_paths_are_stored_after_their_alert_and_wait_out_a_database_outage(store, monkeypatch):
+    # Arrange
+    run = store.start_run('real_b2')
+    clock = Clock()
+    w = BufferedWriter(store, run, retry_s=5.0, clock=clock)
+    # Act: the alert and its path go in; then the database fails while the path grows
+    w.submit_alert(alert(1))
+    assert w.submit_paths({1: WALK[:2]}) == [] and not w.paths
+    with monkeypatch.context() as m:
+        break_database(store, m)
+        w.submit_paths({1: WALK[:4]})
+        w.submit_paths({1: WALK})
+        assert list(w.paths) == [1] and not w.db_ok          # one entry: the latest path
+    clock.t = 12.0
+    w.flush_paths()
+    # Assert
+    assert not w.paths and w.db_ok
+    row = store.find_alerts(run_id=run)[0]['id']
+    assert len(store.alert_path(row)) == len(WALK)
+
+
+def test_a_path_waits_while_its_alert_is_unsaved_and_an_unknown_alert_is_dropped(
+        store, monkeypatch):
+    # Arrange: alert 1 is stuck in the buffer; alert 7 never existed
+    run = store.start_run('real_b2')
+    w = BufferedWriter(store, run, clock=Clock())
+    with monkeypatch.context() as m:
+        break_database(store, m)
+        w.submit_alert(alert(1))
+        # Act: the path is kept, not written ahead of the alert
+        assert w.submit_paths({1: WALK}) == []
+        assert w.paths and len(w.pending) == 1
+    w.clock.t = 12.0
+    w.flush()
+    logs = w.submit_paths({1: WALK, 7: WALK})
+    # Assert: stored for 1; 7 is reported once and not retried
+    assert any('alert 7' in text for _level, text in logs)
+    assert store.alert_path(store.find_alerts(run_id=run)[0]['id']) is not None
+    assert w.submit_paths({7: WALK}) == [] and not w.paths

@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS operator_actions (
     operator  TEXT
 );
 
+CREATE TABLE IF NOT EXISTS alert_paths (
+    alert_id    BIGINT PRIMARY KEY REFERENCES alerts(id),
+    points      TEXT NOT NULL,
+    n_points    INTEGER NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns
                    WHERE table_schema = current_schema() AND table_name = 'alerts' AND column_name = 'stored_at') THEN

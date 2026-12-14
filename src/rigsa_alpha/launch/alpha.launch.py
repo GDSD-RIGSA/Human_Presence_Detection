@@ -41,6 +41,7 @@ from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch_ros.actions import Node
 
 from rigsa_alpha.common import rpy_quat
+from rigsa_alpha.detection import REAL_RADAR_TRACKING
 from rigsa_alpha.scenario import SENTRY_POST, SIM_PERSON_SNR_DB, TOP_RADAR_XYZ
 
 try:
@@ -49,14 +50,6 @@ try:
 except ImportError:   # event log (RIG-56..59) not installed: run the detector without it
     DEFAULT_DSN = 'host=localhost port=5432 dbname=rigsa user=rigsa password=rigsa'
     HAVE_EVENT_LOG = False
-
-
-# Real radar points are sparser and jumpier than simulated ones (clutter removal, ~15 deg
-# azimuth): keep tracks through longer gaps and give the same ID back to a person who reappears
-# nearby.
-ROOM_TRACKING = {'gate': 2.0, 'lost_after': 4.0, 'reacquire_s': 15.0, 'reacquire_m': 3.0,
-                 'eps': 0.6}
-
 
 RVIZ = {'2d': 'operator.rviz', '3d': 'demo.rviz'}
 RADAR_MOUNT_ARGS = dict(zip(('radar_x', 'radar_y', 'radar_z', 'radar_roll', 'radar_pitch',
@@ -154,7 +147,7 @@ def setup(context):
                                          **mount}]))
     actions += [
         Node(package='rigsa_alpha', executable='detector', output='screen',
-             parameters=([ROOM_TRACKING] if radar in ('real', 'bag') else [])
+             parameters=([REAL_RADAR_TRACKING] if radar in ('real', 'bag') else [])
              + ([{'snr_db': SIM_PERSON_SNR_DB}] if free_drive and radar == 'sim' else [])
              + ([os.path.expanduser(a['detector_params'])] if a['detector_params'] else [])
              + [{'room': room, 'wall_mask': a['wall_mask'] == 'true' or (

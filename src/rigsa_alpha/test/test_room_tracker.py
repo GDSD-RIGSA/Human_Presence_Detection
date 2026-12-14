@@ -2,8 +2,7 @@
 import numpy as np
 import pytest
 
-from rigsa_alpha.detection import (BackgroundMask, Detector, Track, assign,
-                                   merge_close)
+from rigsa_alpha.detection import BackgroundMask, Cluster, Detector, Track, assign, merge_close
 
 ROOM = dict(gate=2.0, lost_after=4.0, reacquire_s=15.0, reacquire_m=3.0, eps=0.6)
 IMPROVED = dict(ROOM, max_range=6.5, snr_db=16.0, snr_db_per_m=0.5, doppler_k=1.0, absorb_m=1.2,
@@ -106,9 +105,9 @@ def test_defaults_ignore_the_new_columns():
 
 
 def test_merge_close_and_assign():
-    merged = merge_close([(np.array([0.0, 0.0]), 4), (np.array([0.5, 0.0]), 4),
-                          (np.array([5.0, 0.0]), 3)], 1.0)
-    assert len(merged) == 2 and np.allclose(merged[0][0], [0.25, 0.0]) and merged[0][1] == 8
+    merged = merge_close([Cluster(np.array([0.0, 0.0]), 4), Cluster(np.array([0.5, 0.0]), 4),
+                          Cluster(np.array([5.0, 0.0]), 3)], 1.0)
+    assert len(merged) == 2 and np.allclose(merged[0].pos, [0.25, 0.0]) and merged[0].n == 8
     big = 1e9
     cost = np.array([[1.0, 2.0], [1.5, big]])
     # optimal (3.5), not greedy-first (row 0 takes col 0)
@@ -119,7 +118,7 @@ def test_max_range_boundary_is_inclusive():
     det = Detector(open_room(), **IMPROVED)   # max_range = 6.5 m
     pts = np.array([[6.5, 0.0, 1.0, 22.0, 0.4],     # exactly max_range
                     [6.6, 0.0, 1.0, 22.0, 0.4]])    # just beyond it
-    kept = det.filter(pts, sensor_xy=RADAR)
+    kept = det.filter(pts, sensor_xy=RADAR).points
     assert kept[:, 0].tolist() == [6.5]
 
 

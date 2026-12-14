@@ -1,0 +1,4 @@
+#!/bin/bash
+# Real B2 operator entry point. Resolve the file, not the directory of a symlink.
+script=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+exec bash "${script%/*}/b2_session.sh" --b2 "$@"
