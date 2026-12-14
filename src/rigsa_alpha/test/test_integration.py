@@ -170,7 +170,7 @@ def test_one_walking_bag_gives_one_alert_and_one_track_in_postgres(postgres_sche
         settle = time.monotonic() + SETTLE_S
         while time.monotonic() < settle:
             executor.spin_once(timeout_sec=0.02)
-        run_id = logger.run_id
+        run_id = logger.writer.run_id
         logger.close()       # flush the buffer and close the run
         executor.spin_once(timeout_sec=0.1)
 

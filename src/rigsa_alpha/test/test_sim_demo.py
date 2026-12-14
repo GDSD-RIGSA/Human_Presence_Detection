@@ -158,7 +158,7 @@ def test_simulated_demo_gives_alerts_and_rows_in_postgres(postgres_schema):
 
         # Act: run the scene
         spin_for(executor, RUN_S)
-        run_id = logger.run_id
+        run_id = logger.writer.run_id
         evaluator.report()          # score what happened, publish it on /evaluation
         spin_for(executor, SETTLE_S)
         logger.close()              # flush the buffer and close the run
