@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Mark what really happens during a recording, so tools/replay_walk.py can score the detector.
 
-Run it on the operator machine, in the same environment as real_b2.launch.py, next to
+Run it on the operator machine (scripts/b2_session.sh runs it in the background and feeds it
+`b2_session.sh mark <line>`), in the same environment as real_b2.launch.py, next to
 
-    ros2 bag record -o ~/rigsa_bags/walk_<when> /radar/live_points /tf /tf_static /tracks \\
-      /alerts /radar/foreground /scene_mark
+    ros2 bag record -o ~/rigsa_bags/<scene> /radar/live_points /tf /tf_static /alerts /scene_mark
 
 and type a line, then Enter, the moment something happens:
 

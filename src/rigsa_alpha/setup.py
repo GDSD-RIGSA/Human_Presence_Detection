@@ -16,6 +16,10 @@ setup(
         ('share/' + package_name + '/sql', glob('sql/*.sql')),
         ('share/' + package_name + '/params', glob('params/*.yaml')),
         ('share/' + package_name + '/radar_cfg', glob('radar_cfg/*.cfg')),
+        ('share/' + package_name + '/tools', [
+            'tools/' + name + '.py' for name in
+            ('check_bag', 'score_field', 'replay_walk', 'replay_room', 'calibrate_mount')
+        ]),
     ],
     install_requires=['setuptools'],
     tests_require=['pytest'],

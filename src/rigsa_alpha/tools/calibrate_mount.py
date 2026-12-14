@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Calibrate the radar mount and the radar/pose time offset from recordings of the walking B2.
 
-The radar runs without clutter removal, so walls and furniture are in every frame. Two things
+Record with hardware clutter removal off so walls and furniture are visible. Frames tagged as
+clutter removal on are excluded from the fit. Two things
 must hold for those static returns when mount and timing are right:
 
   Doppler   each static point's radial velocity is the radar's own motion along its ray
@@ -18,7 +19,8 @@ the accumulated static map. z and roll stay as recorded (these recordings can't 
         [--mount "x y z yaw pitch roll"] [--svg walls.svg]
 
 Best on the "B2 walks, nobody around" recording, with a few turns. The mount starts from the
-bag's base_link -> radar_link (--mount when the bag has none). Prints the suggested
+bag's base_link -> radar_link, or the `mount:` of the bag's truth.yaml when present (--mount
+overrides both). Prints the suggested
 RADAR_MOUNT for run_remote_b2.sh and the --pose-offset for replay_walk.py, each with the range
 of values that score within 1 % of the best: a wide range means this recording can't tell.
 Offline only: reads bags, publishes nothing.
@@ -36,13 +38,15 @@ sys.path.insert(0, os.path.join(HERE, '..'))
 sys.path.insert(0, HERE)
 
 from rigsa_alpha.common import read_cloud_full, transform_matrix   # noqa: E402
-from replay_walk import Recording, stamp_ns   # noqa: E402
+from rigsa_alpha.detector_node import cloud_clutter_removal   # noqa: E402
+from replay_walk import Recording, load_truth, stamp_ns   # noqa: E402
 
 HALF_DT = 0.1         # s, radar velocity by centred difference over 2 * HALF_DT
 MIN_SPEED = 0.15      # m/s, slower frames carry no Doppler information
 MIN_RANGE, MAX_RANGE = 0.3, 6.5
 CLIP = 0.3            # m/s, larger Doppler residuals are people or multipath (truncated loss)
 STATIC = 0.15         # m/s, residual under which a point counts as static for the map
+WALL_DOPPLER_SLACK = 1.5  # the wall-map fit keeps the Doppler cost within this factor of its best
 CELL = 0.05           # m, sharpness grid ...
 BLUR = 0.075          # m, ... blurred by this (sigma)
 WITHIN = 0.01         # report the values scoring within 1 % of the best
@@ -86,6 +90,8 @@ class Data:
         self.stamps = np.array([stamp_ns(c.header.stamp) for c in rec.clouds], dtype=np.int64)
         pts, idx = [], []
         for k, c in enumerate(rec.clouds):
+            if cloud_clutter_removal(c) == 1.0:
+                continue
             p = read_cloud_full(c).astype(float)
             r = np.linalg.norm(p[:, :3], axis=1)
             p = p[(r > MIN_RANGE) & (r < max_range)]
@@ -344,8 +350,8 @@ def calibrate(datas, mount, offset=0.0, turned=None):
     """
     state = as_state(mount, offset)
     if doppler_cost(datas, *state_args(state)) is None:
-        raise SystemExit('the B2 never moved faster than %.2f m/s: nothing to calibrate'
-                         % MIN_SPEED)
+        raise SystemExit('no usable radar returns while the B2 moved at least %.2f m/s: '
+                         'walk with hardware clutter removal off' % MIN_SPEED)
     if turned is None:
         turned = motion_summary(datas)[1]
 
@@ -355,8 +361,14 @@ def calibrate(datas, mount, offset=0.0, turned=None):
     state = descend(dop, state, DOPPLER_PARAMS, passes=2)
     state = polish(dop, state, DOPPLER_PARAMS)
     masks = static_masks(datas, *state_args(state))
+    dop_best = dop(*state_args(state))
 
     def walls(m, o):
+        # the wall map alone is degenerate when the B2 turns in place (a radar moved onto the
+        # turn axis sees no motion at all): it may only choose among mounts the Doppler accepts
+        c = dop(m, o)
+        if c is None or c > WALL_DOPPLER_SLACK * dop_best:
+            return None
         return map_cost(datas, masks, m, o)
 
     fitted = {n: 'Doppler' for n in DOPPLER_PARAMS}
@@ -391,7 +403,14 @@ def main():
     ap.add_argument('--max-range', type=float, default=MAX_RANGE)
     ap.add_argument('--svg', help='static map before/after of the first bag')
     a = ap.parse_args()
-    datas = [Data(Recording(bag, a.topic), a.max_range) for bag in a.bags]
+    datas = []
+    for bag in a.bags:
+        d = Data(Recording(bag, a.topic), a.max_range)
+        fixed = load_truth(os.path.join(bag, 'truth.yaml'))['mount']
+        if fixed:   # recorded wrong and corrected in truth.yaml, as replay_walk.py reads it
+            d.bag_mount = tuple(float(v) for v in fixed.split())
+            print(f'   {d.name}: mount from truth.yaml = {fixed}')
+        datas.append(d)
     if a.mount:
         mount = tuple(float(v) for v in a.mount.split())
         if len(mount) != 6:
@@ -417,11 +436,18 @@ def main():
         total = sum(int((d.geometry(*state_args(st))[3] >= MIN_SPEED).sum()) for d in datas)
         return n / total if total else 0.0
 
+    def rms(cost):   # None: no frame of the radar moves fast enough at that mount (turn in place)
+        return '-' if cost is None else f'{math.sqrt(cost):.3f}'
+
     print(f'   Doppler residual (rms, truncated at {CLIP} m/s): '
-          f'{math.sqrt(before_cost):.3f} -> {math.sqrt(after_cost):.3f} m/s; '
+          f'{rms(before_cost)} -> {rms(after_cost)} m/s; '
           f'static share {100 * static_share(start):.0f} % -> {100 * static_share(state):.0f} %')
     print(f'   {"":8} {"bag":>9} {"best":>9}   within 1 % of best     fitted on')
     for name in ('offset', 'yaw', 'pitch', 'x', 'y'):
+        if not curves[name]:
+            print(f'   {name:8} {fmt(name, start[name]):>9} {fmt(name, state[name]):>9}   '
+                  f'no data{"":13}{fitted[name]}')
+            continue
         lo, hi, edge = within(curves[name])
         note = '  (not constrained here)' if edge else ''
         if name in MAP_PARAMS and turned < 45:

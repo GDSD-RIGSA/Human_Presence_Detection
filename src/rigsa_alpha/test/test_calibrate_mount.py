@@ -9,8 +9,8 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'tools'))
 
-from calibrate_mount import (Data, calibrate, matrix_mount, mount_matrix,  # noqa: E402
-                             within)
+from calibrate_mount import (Data, calibrate, doppler_cost, matrix_mount,  # noqa: E402
+                             mount_matrix, state_args, within)
 
 BAG_MOUNT = (0.34, 0.0, 0.30, 0.0, 0.0, 0.0)                       # what run_remote_b2 published
 TRUE_MOUNT = (0.30, 0.05, 0.30, math.radians(4.0), math.radians(8.0), 0.0)
@@ -26,13 +26,13 @@ def yaw_rate(t):
     return 0.4 if 4.0 <= t < 8.0 else (-0.4 if 10.0 <= t < 14.0 else 0.0)
 
 
-def path():
-    """(t, x, y, yaw) at 1 ms: B2 walks 0.5 m/s with a left and a right turn."""
+def path(speed=SPEED, rate=yaw_rate):
+    """(t, x, y, yaw) at 1 ms: by default the B2 walks 0.5 m/s with a left and a right turn."""
     dt = 0.001
     t = np.arange(0.0, SECONDS + dt, dt)
-    yaw = np.cumsum([yaw_rate(v) * dt for v in t])
-    x = np.cumsum(SPEED * np.cos(yaw) * dt)
-    y = np.cumsum(SPEED * np.sin(yaw) * dt)
+    yaw = np.cumsum([rate(v) * dt for v in t])
+    x = np.cumsum(speed * np.cos(yaw) * dt)
+    y = np.cumsum(speed * np.sin(yaw) * dt)
     return t, x, y, yaw
 
 
@@ -54,12 +54,12 @@ def wall_points(rng, n=400):
     return np.vstack(out)
 
 
-def write_bag(path_dir):
+def write_bag(path_dir, p=None, clutter_tag=None):
     import rosbag2_py
     from builtin_interfaces.msg import Time
     from rclpy.serialization import serialize_message
     from tf2_msgs.msg import TFMessage
-    from rigsa_alpha.common import make_cloud, make_tf, rpy_quat, yaw_quat
+    from rigsa_alpha.common import CLOUD_FIELDS, make_cloud, make_tf, rpy_quat, yaw_quat
     writer = rosbag2_py.SequentialWriter()
     writer.open(rosbag2_py.StorageOptions(uri=str(path_dir), storage_id='sqlite3'),
                 rosbag2_py.ConverterOptions('cdr', 'cdr'))
@@ -69,7 +69,7 @@ def write_bag(path_dir):
         writer.create_topic(rosbag2_py.TopicMetadata(name=name, type=kind,
                                                      serialization_format='cdr'))
     rng = np.random.default_rng(7)
-    p = path()
+    p = path() if p is None else p
     t0 = 1_000 * 10**9
 
     def stamp(ns):
@@ -106,7 +106,12 @@ def write_bag(path_dir):
         doppler = -(u @ vel) + rng.normal(0, 0.03, len(ok))
         rows = np.column_stack([local[ok], np.full(len(ok), 25.0), doppler])
         ns = t0 + round(t * 1e9)
-        writer.write('/radar/live_points', serialize_message(make_cloud(rows, stamp(ns))), ns)
+        fields = CLOUD_FIELDS
+        if clutter_tag is not None:
+            rows = np.column_stack((rows, np.full(len(rows), clutter_tag(t))))
+            fields = (*fields, 'clutter_removal')
+        writer.write('/radar/live_points',
+                     serialize_message(make_cloud(rows, stamp(ns), fields=fields)), ns)
     del writer
 
 
@@ -117,6 +122,44 @@ def data(tmp_path_factory):
     bag = tmp_path_factory.mktemp('cal') / 'walk'
     write_bag(bag)
     return Data(Recording(str(bag)))
+
+
+@pytest.fixture(scope='module')
+def turning_data(tmp_path_factory):
+    pytest.importorskip('rosbag2_py')
+    from replay_walk import Recording
+    bag = tmp_path_factory.mktemp('cal') / 'turn'
+    # turns in place, left then right every 4 s (a constant rate can't tell a delay from yaw)
+    write_bag(bag, path(speed=0.0, rate=lambda t: 0.8 if int(t // 4) % 2 == 0 else -0.8))
+    return Data(Recording(str(bag)))
+
+
+def test_clutter_on_frames_are_not_used_for_calibration(tmp_path):
+    pytest.importorskip('rosbag2_py')
+    from replay_walk import Recording
+
+    bag = tmp_path / 'mixed'
+    write_bag(bag, clutter_tag=lambda t: 0.0 if t < 4 else (1.0 if t < 8 else 0.5))
+    data = Data(Recording(str(bag)))
+    used_times = data.stamps[data.idx] * 1e-9 - 1000
+
+    assert np.any(used_times < 4)
+    assert not np.any((used_times >= 4) & (used_times < 8))
+    assert np.any(used_times >= 8)
+
+
+def test_check_bag_skips_calibration_when_walking_only_with_clutter_on(tmp_path):
+    pytest.importorskip('rosbag2_py')
+    from check_bag import check
+
+    bag = tmp_path / 'clutter_on'
+    write_bag(bag, clutter_tag=lambda _: 1.0)
+    output = []
+    redo, _ = check(str(bag), out=output.append)
+
+    assert not redo
+    assert any('calibration: skipped (no usable radar returns while walking' in line
+               for line in output)
 
 
 def test_mount_matrix_round_trips():
@@ -138,3 +181,12 @@ def test_recovers_mount_yaw_pitch_xy_and_the_pose_delay(data):
     assert state['x'] == pytest.approx(TRUE_MOUNT[0], abs=0.05)
     assert state['y'] == pytest.approx(TRUE_MOUNT[1], abs=0.05)
     assert not within(curves['yaw'])[2] and not within(curves['offset'])[2]
+
+
+def test_turning_in_place_keeps_the_radar_off_the_turn_axis(turning_data):
+    # Act
+    state, _, _, _, _ = calibrate([turning_data], turning_data.bag_mount)
+    # Assert: the fitted mount still explains the Doppler of the walls, and the delay is found
+    assert doppler_cost([turning_data], *state_args(state)) is not None
+    assert state['offset'] == pytest.approx(DELAY, abs=0.04)
+    assert state['x'] == pytest.approx(TRUE_MOUNT[0], abs=0.1)

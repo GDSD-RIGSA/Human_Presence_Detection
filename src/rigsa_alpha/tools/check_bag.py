@@ -14,6 +14,7 @@ import glob
 import math
 import os
 import sys
+from collections import Counter
 
 import numpy as np
 
@@ -24,7 +25,8 @@ sys.path.insert(0, HERE)
 from calibrate_mount import (MIN_TURN_DEG, Data, calibrate, doppler_cost, fmt,   # noqa: E402
                              motion_summary, state_args, within, as_state)
 from replay_walk import (Recording, evaluate, field_params, format_scores,   # noqa: E402
-                         load_truth, mark_command, replay, stamp_ns)
+                         load_truth, mark_command, replay, stamp_ns, truth_marks)
+from rigsa_alpha.detector_node import cloud_clutter_removal   # noqa: E402
 
 MIN_RATE_HZ = 7.0      # radar normally 10 Hz
 MIN_POSE_SHARE = 0.95  # clouds that must find a pose
@@ -44,7 +46,7 @@ def check(bag, expect=None, cal=True, out=print):
     redo, notes = [], []
     rec = Recording(bag)
     truth = load_truth(os.path.join(bag, 'truth.yaml'))
-    marks = sorted(rec.marks + truth['marks'])
+    marks = truth_marks(rec, truth)
     expect = expect if expect is not None else truth['people']
     n = len(rec.clouds)
     rate = (n - 1) / rec.duration if rec.duration > 0 else 0.0
@@ -57,6 +59,9 @@ def check(bag, expect=None, cal=True, out=print):
     gaps = np.diff([stamp_ns(c.header.stamp) for c in rec.clouds]) * 1e-9
     if len(gaps) and gaps.max() > 1.0:
         notes.append(f'radar gap of {gaps.max():.1f} s')
+    tags = Counter(map(cloud_clutter_removal, rec.clouds))
+    out(f'   hardware clutter removal: {tags[1.0]} on, {tags[0.0]} off, '
+        f'{tags[0.5]} switching, {tags[None]} untagged/empty clouds')
 
     data = Data(rec)
     pose_share = float(data._lookup(0.0)[1].mean())
@@ -111,8 +116,13 @@ def check(bag, expect=None, cal=True, out=print):
             'walking)')
         return redo, notes
     start = as_state(data.bag_mount, 0.0)
+    cost = doppler_cost([data], *state_args(start))
+    if cost is None:
+        out('   calibration: skipped (no usable radar returns while walking; '
+            'walk with hardware clutter removal off)')
+        return redo, notes
     state, curves, _, _, fitted = calibrate([data], data.bag_mount, turned=turned)
-    before = math.sqrt(doppler_cost([data], *state_args(start)))
+    before = math.sqrt(cost)
     after = math.sqrt(doppler_cost([data], *state_args(state)))
     out(f'   calibration: Doppler residual {before:.3f} -> {after:.3f} m/s')
     for name in ('offset', 'yaw', 'pitch', 'x', 'y'):

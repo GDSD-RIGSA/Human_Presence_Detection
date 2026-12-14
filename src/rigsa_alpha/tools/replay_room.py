@@ -28,8 +28,7 @@ def room_mask(res=0.05):
     return BackgroundMask(np.zeros((h, w), dtype=np.int8), res, (-2.0, -8.0))
 
 
-def read_bag(path):
-    """Yields (t, (N, 5) points in radar_link) for every /radar/points message."""
+def _bag_clouds(path):
     import rosbag2_py
     from rclpy.serialization import deserialize_message
     from sensor_msgs.msg import PointCloud2
@@ -41,7 +40,13 @@ def read_bag(path):
     while reader.has_next():
         _, data, _ = reader.read_next()
         msg = deserialize_message(data, PointCloud2)
-        yield msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, read_cloud_full(msg)
+        yield msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, msg
+
+
+def read_bag(path):
+    """Yields (t, (N, 5) points in radar_link) for every /radar/points message."""
+    for t, msg in _bag_clouds(path):
+        yield t, read_cloud_full(msg)
 
 
 def load_params(path):
@@ -55,14 +60,21 @@ def load_params(path):
     return out
 
 
-def replay(path, params, radar_height=1.0):
-    det = Detector(room_mask(), **params)
+def replay(path, params, radar_height=1.0, *, use_room_mask=True):
+    from rigsa_alpha.detector_node import cloud_clutter_removal
+    det = Detector(room_mask() if use_room_mask else None, **params)
     alerts, ids, t0 = [], set(), None
-    for t, pts in read_bag(path):
+    for t, msg in _bag_clouds(path):
         t0 = t if t0 is None else t0
-        pts = pts.copy()
+        pts = read_cloud_full(msg)
         pts[:, 2] += radar_height
-        for tr in det.update(pts, t, sensor_xy=(0.0, 0.0)):
+        tag = cloud_clutter_removal(msg)
+        # Historical room bags all used hardware clutter removal. Unlike untagged B2 bags,
+        # take that as ground truth unless this cloud actually carries the newer tag.
+        clutter_removed = (tag == 1.0 or (tag is None and all(
+            field.name != 'clutter_removal' for field in msg.fields)))
+        for tr in det.update(pts, t, sensor_xy=(0.0, 0.0), sensor_vel=(0.0, 0.0),
+                             clutter_removed=clutter_removed):
             alerts.append((t - t0, tr.id, float(np.hypot(*tr.pos)), tr.n_points))
         ids.update(tr.id for tr in det.confirmed_tracks())
     return alerts, ids
