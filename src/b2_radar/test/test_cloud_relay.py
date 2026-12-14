@@ -6,7 +6,7 @@ import pytest
 pytest.importorskip('rclpy')
 from b2_radar.cloud_relay import CloudRelay, parse_args  # noqa: E402
 from builtin_interfaces.msg import Time  # noqa: E402
-from sensor_msgs.msg import PointCloud2  # noqa: E402
+from sensor_msgs.msg import PointCloud2, PointField  # noqa: E402
 
 
 class FakeLogger:
@@ -68,6 +68,21 @@ def test_restamps_with_receive_time_by_default():
     relay.on_cloud(cloud(sec=100))
     stamp = dst.published[0].header.stamp
     assert (stamp.sec, stamp.nanosec) == (5, 123)
+
+
+def test_restamping_preserves_the_clutter_field_and_payload():
+    relay, _, dst = make()
+    msg = cloud()
+    names = ('x', 'y', 'z', 'intensity', 'velocity', 'clutter_removal')
+    msg.fields = [PointField(name=name, offset=4 * k, datatype=PointField.FLOAT32, count=1)
+                  for k, name in enumerate(names)]
+    msg.height, msg.width, msg.point_step, msg.row_step = 1, 1, 24, 24
+    payload = b'\x00' * 20 + b'\x00\x00\x00\x3f'   # transition tag 0.5
+    msg.data = payload
+    relay.on_cloud(msg)
+    [out] = dst.published
+    assert out.fields[-1].name == 'clutter_removal' and out.fields[-1].offset == 20
+    assert out.point_step == 24 and bytes(out.data) == payload
 
 
 def test_keep_stamp():

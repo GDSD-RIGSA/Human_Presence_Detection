@@ -7,12 +7,14 @@ Run each side in its own shell environment, so the stock robot DDS domain and th
 telemetry domain never meet in one process:
   tap    (robot environment: unitree_ros2 setup.sh, robot DDS) subscribes ONLY to the Unitree
          sport state (unitree_go/SportModeState, default /sportmodestate, i.e. DDS
-         rt/sportmodestate), takes position and the IMU quaternion from that same message, and
-         writes one JSON line per accepted sample to stdout (logs go to stderr).
+         rt/sportmodestate) and writes one JSON line per accepted sample to stdout (logs go
+         to stderr). Each line carries pose and planar velocity from the same observation.
   relay  (field environment: Humble + this workspace, field domain) reads those lines from
          stdin and broadcasts the dynamic TF map -> base_link on /tf, stamped with the receive
-         time recorded by the tap. It publishes only when a fresh, newer sample arrives; it never
-         re-publishes an old pose. It has no control publisher, service client or motion API.
+         time recorded by the tap. It also publishes the map-frame base velocity and yaw rate on
+         /b2/base_velocity with the same stamp. With Unitree message types sourced, it can mirror
+         the original sport-state message, including the robot's stamp, for field recordings.
+         It has no control publisher, service client or motion API.
 
 "map" is the local Unitree odometry frame (origin where the robot's odometry started), not a
 surveyed map. The sample is the sport-state `position` (metres) with the IMU quaternion
@@ -20,22 +22,26 @@ surveyed map. The sample is the sport-state `position` (metres) with the IMU qua
 is not evidenced for the real robot).
 
 Tap parameters: state_topic (/sportmodestate), max_rate_hz (50; 0 = every message),
-  max_abs_position_m (1000).
+  max_abs_position_m (1000), include_sport_state (false).
 Relay parameters: max_age_s (1.0; sample older than this on arrival is dropped; 0 disables),
-  max_future_s (0.5).
+  max_future_s (0.5), publish_sport_state (false).
 """
+import base64
 import json
 import math
 import sys
 import time
 
+from geometry_msgs.msg import TwistStamped
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.serialization import serialize_message
 from rclpy.utilities import remove_ros_args
 
 FORMAT = 'b2_live_pose/1'
 FRAME, CHILD = 'map', 'base_link'
+BASE_VELOCITY_TOPIC = '/b2/base_velocity'
 QUAT_NORM_TOL = 0.02          # float32 quaternion from the robot; renormalised before use
 
 
@@ -55,6 +61,14 @@ def validate(pos, quat, max_abs_position_m):
     return pos, [v / norm for v in quat]
 
 
+def map_velocity(vx, vy, quat):
+    """Rotate a planar B2 body velocity into the Unitree odometry frame."""
+    w, x, y, z = quat
+    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    c, s = math.cos(yaw), math.sin(yaw)
+    return c * vx - s * vy, s * vx + c * vy
+
+
 class Tap(Node):
     def __init__(self):
         super().__init__('b2_pose_tap')
@@ -68,6 +82,7 @@ class Tap(Node):
         self.declare_parameter('state_topic', '/sportmodestate')
         self.declare_parameter('max_rate_hz', 50.0)
         self.declare_parameter('max_abs_position_m', 1000.0)
+        self.include_sport_state = self.declare_parameter('include_sport_state', False).value
         topic = self.get_parameter('state_topic').value
         rate = float(self.get_parameter('max_rate_hz').value)
         self.min_dt_ns = int(1e9 / rate) if rate > 0 else 0
@@ -91,10 +106,17 @@ class Tap(Node):
             return
         self.last_ns = recv_ns
         self.seq += 1
-        line = json.dumps(dict(
-            fmt=FORMAT, seq=self.seq, recv_ns=recv_ns,
-            robot_stamp=[int(msg.stamp.sec), int(msg.stamp.nanosec)],
-            frame=FRAME, child=CHILD, pos_m=pos, quat_wxyz=quat), separators=(',', ':'))
+        sample = dict(fmt=FORMAT, seq=self.seq, recv_ns=recv_ns,
+                      robot_stamp=[int(msg.stamp.sec), int(msg.stamp.nanosec)],
+                      frame=FRAME, child=CHILD, pos_m=pos, quat_wxyz=quat)
+        # Real B2 velocity is body-frame even though position is already in odometry.
+        vx, vy = float(msg.velocity[0]), float(msg.velocity[1])
+        yaw_rate = float(msg.yaw_speed)
+        if all(map(math.isfinite, (vx, vy, yaw_rate))):
+            sample['motion'] = (*map_velocity(vx, vy, quat), yaw_rate)
+        if self.include_sport_state:
+            sample['sport_state_cdr'] = base64.b64encode(serialize_message(msg)).decode('ascii')
+        line = json.dumps(sample, separators=(',', ':'))
         try:
             sys.stdout.write(line + '\n')
             sys.stdout.flush()
@@ -123,6 +145,13 @@ class Relay(Node):
         self.max_age_ns = int(float(self.get_parameter('max_age_s').value) * 1e9)
         self.max_future_ns = int(float(self.get_parameter('max_future_s').value) * 1e9)
         self.tf = TransformBroadcaster(self)
+        self.velocity_pub = self.create_publisher(
+            TwistStamped, BASE_VELOCITY_TOPIC, qos_profile_sensor_data)
+        self.state_pub = None
+        if self.declare_parameter('publish_sport_state', False).value:
+            from unitree_go.msg import SportModeState
+            self.state_pub = self.create_publisher(
+                SportModeState, '/sportmodestate', qos_profile_sensor_data)
         self.last_ns = 0
         self.sent = 0
 
@@ -153,7 +182,23 @@ class Relay(Node):
         stamp = Time(sec=recv_ns // 10**9, nanosec=recv_ns % 10**9)
         if self.zero_z:
             pos = [pos[0], pos[1], 0.0]
+        if 'motion' in d:
+            try:
+                vx, vy, yaw_rate = map(float, d['motion'])
+                if all(map(math.isfinite, (vx, vy, yaw_rate))):
+                    twist = TwistStamped()
+                    twist.header.frame_id, twist.header.stamp = FRAME, stamp
+                    twist.twist.linear.x, twist.twist.linear.y = vx, vy
+                    twist.twist.angular.z = yaw_rate
+                    self.velocity_pub.publish(twist)
+            except (TypeError, ValueError) as e:
+                self.get_logger().warn('Dropped bad velocity: %s' % e, throttle_duration_sec=2.0)
         self.tf.sendTransform(make_tf(stamp, FRAME, CHILD, pos, (x, y, z, w)))
+        if self.state_pub is not None and 'sport_state_cdr' in d:
+            try:
+                self.state_pub.publish(base64.b64decode(d['sport_state_cdr'], validate=True))
+            except (TypeError, ValueError) as e:
+                self.get_logger().warn('Dropped bad raw state: %s' % e, throttle_duration_sec=2.0)
         self.sent += 1
         if self.sent == 1:
             self.get_logger().info('Relaying map -> base_link')
