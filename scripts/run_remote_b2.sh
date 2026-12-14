@@ -7,7 +7,7 @@
 # Data path (one way, read-only):
 #   pc4: RIGSA zenoh-bridge-dds on 127.0.0.1:30447 (mirror domain 42, allow-listed topics only)
 #     == ssh -L ==> local zenoh-bridge-dds (client) -> DDS domain BRIDGE_DOMAIN, loopback only
-#     -> pose:  b2_live_pose tap (/sportmodestate) | relay -> /tf map -> base_link
+#     -> pose:  b2_live_pose tap | relay -> /tf, /b2/base_velocity, /sportmodestate (sampled)
 #     -> radar: b2_radar.cloud_relay -> /radar/live_points (radar_link)
 #     both on OPERATOR_DOMAIN, CycloneDDS on loopback only.
 # Both ends refuse data from the operator side: RIGSA's bridge accepts only subscriptions, and the local
@@ -16,7 +16,9 @@
 # until then the panel shows the pose and "radar 0 Hz".
 #
 # Optional settings (environment or <repo>/local.env):
-#   RADAR_MOUNT="x y z yaw pitch roll"   publish the static base_link -> radar_link (metres, radians)
+#   RADAR_MOUNT="x y z yaw pitch roll"   static base_link -> radar_link (metres, radians); default
+#                                        "0.34 0 0.30 0 0 3.14159" (the real B2's board is mounted
+#                                        upside down, so roll 180°); RADAR_MOUNT= (empty) publishes none
 #   RADAR_KEEP_STAMP=1                   keep pc4's cloud stamps (only with synchronised clocks);
 #                                        default restamps on receive, like the pose
 #   POSE_RATE_HZ (20)                    rate of map -> base_link
@@ -25,18 +27,8 @@
 # WINDOW_CHECK_S seconds; when it closes, everything stops. Never point this at the robot network.
 set -o pipefail
 
-RIGSA_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-[ -f "$RIGSA_REPO/local.env" ] && source "$RIGSA_REPO/local.env"
-: "${B2_SSH:=success26-equipo1@100.106.72.10}"          # team account on pc4 (Tailscale)
-: "${B2_LOCAL_PORT:=30447}"                             # local end of the tunnel
-: "${RIGSA_REMOTE_DIR:=$HOME/.local/share/rigsa-remote-b2}"
-: "${OPERATOR_DOMAIN:=7}"                               # domain of /tf and the radar for the operator panel
-: "${BRIDGE_DOMAIN:=42}"                                # local loopback domain written by the bridge
-: "${WINDOW_CHECK_S:=60}"
-: "${LOG_DIR:=$RIGSA_REPO/log}"
-: "${RADAR_MOUNT:=}"
-: "${RADAR_KEEP_STAMP:=0}"
-: "${POSE_RATE_HZ:=20}"     # tap rate; the panel needs ~10 Hz and falls behind on /tf at 50 Hz with radar
+# shellcheck source=/dev/null
+source "$(dirname "${BASH_SOURCE[0]}")/b2_common.sh"
 REMOTE_PORT=30447                                       # fixed by RIGSA (corte.nft, b2.json5)
 TOPICS='^rt/(sportmodestate|radar/live_points)$'       # requested from RIGSA's bridge
 
@@ -44,10 +36,12 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 say() { echo "[remote-b2] $*"; }
 
 CHECK_S=
+MANAGED=
 case "${1:-}" in
     '') ;;
     --check) CHECK_S=${2:-10}; [[ "$CHECK_S" =~ ^[0-9]+$ ]] && [ "$CHECK_S" -ge 3 ] || die "--check needs seconds >= 3" ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    --managed) MANAGED=${2:?missing session state path} ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     *) die "unknown option '$1' (see --help)" ;;
 esac
 
@@ -66,7 +60,6 @@ if [ -n "$RADAR_MOUNT" ]; then
     for n in "${MOUNT[@]}"; do [[ "$n" =~ $num ]] || die "RADAR_MOUNT: '$n' is not a number"; done
 fi
 BRIDGE=$RIGSA_REMOTE_DIR/zenoh/run-bridge.sh
-UNITREE_SETUP=$RIGSA_REMOTE_DIR/unitree_ws/install/setup.bash
 [ -x "$BRIDGE" ] && [ -f "$UNITREE_SETUP" ] || die "not set up: run scripts/setup_remote_b2.sh"
 [ -f /opt/ros/humble/setup.bash ] || die "ROS 2 Humble not found"
 [ -f /opt/ros/humble/lib/librmw_cyclonedds_cpp.so ] || die "install ros-humble-rmw-cyclonedds-cpp"
@@ -77,10 +70,9 @@ fi
 pgrep -u "$(id -u)" -f 'b2_radar.(b2_live_pose (tap|relay)|cloud_relay)' >/dev/null &&
     die "a b2_live_pose or cloud_relay process is already running: stop it first"
 
-SSH_OPTS=(-o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15)
 # 0 = window open, 1 = window closed, 2 = SSH failed (message in $WINDOW_MSG)
 window_check() {
-    WINDOW_MSG=$(ssh "${SSH_OPTS[@]}" "$B2_SSH" true 2>&1) && return 0
+    WINDOW_MSG=$(timeout 5s ssh "${SSH_OPTS[@]}" "$B2_SSH" true 2>&1) && return 0
     grep -q -i -E 'ventana de acceso|access window' <<<"$WINDOW_MSG" && return 1
     return 2
 }
@@ -92,26 +84,7 @@ esac
 say "access window open on $B2_SSH"
 
 # ---- configuration files
-mkdir -p "$LOG_DIR" "$RIGSA_REMOTE_DIR"
-# CycloneDDS on lo only, unicast discovery: shared by the bridge, the relays and the operator panel.
-LO_XML=$RIGSA_REMOTE_DIR/cyclonedds-lo.xml
-cat > "$LO_XML" <<'EOF'
-<?xml version="1.0" encoding="UTF-8" ?>
-<!-- Written by scripts/run_remote_b2.sh: loopback-only DDS for the remote read and the operator panel. -->
-<CycloneDDS>
-  <Domain Id="any">
-    <General>
-      <Interfaces><NetworkInterface name="lo"/></Interfaces>
-      <AllowMulticast>false</AllowMulticast>
-    </General>
-    <Discovery>
-      <ParticipantIndex>auto</ParticipantIndex>
-      <MaxAutoParticipantIndex>100</MaxAutoParticipantIndex>
-      <Peers><Peer address="localhost"/></Peers>
-    </Discovery>
-  </Domain>
-</CycloneDDS>
-EOF
+mkdir -p "$LOG_DIR" && b2_loopback_config || die "cannot write the loopback DDS configuration"
 RT=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/rigsa-remote-b2.XXXXXX") || die "cannot create a runtime directory"
 mkfifo "$RT/pose.fifo"
 # Local client bridge, receive only: it may declare subscriptions and accept data, never send data,
@@ -138,14 +111,12 @@ cat > "$RT/bridge.json5" <<EOF
 EOF
 
 # Every ROS process here: CycloneDDS on lo. Bridge side also gets the unitree_go messages.
-ros_env() {   # ros_env DOMAIN
-    unset FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE ROS_DISCOVERY_SERVER
-    source /opt/ros/humble/setup.bash || return 1
-    export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp CYCLONEDDS_URI="file://$LO_XML" ROS_LOCALHOST_ONLY=0
-    export ROS_DOMAIN_ID=$1 PYTHONPATH="$RIGSA_REPO/src/b2_radar${PYTHONPATH:+:$PYTHONPATH}"
+ros_env() {   # ros_env DOMAIN [unitree]
+    b2_ros_env "$@" || return 1
+    export PYTHONPATH="$RIGSA_REPO/src/b2_radar${PYTHONPATH:+:$PYTHONPATH}"
 }
-bridge_env() { ros_env "$BRIDGE_DOMAIN" && source "$UNITREE_SETUP"; }
-operator_env() { ros_env "$OPERATOR_DOMAIN"; }
+bridge_env() { ros_env "$BRIDGE_DOMAIN" unitree; }
+operator_env() { ros_env "$OPERATOR_DOMAIN" "$@"; }
 
 PIDS=()        # "NAME:PID", stopped in this order
 stop_pid() {   # stop_pid PID: TERM, wait up to 3 s, then KILL
@@ -164,7 +135,12 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-started() { PIDS+=("$1:$2"); }
+started() {
+    PIDS+=("$1:$2")
+    if [ -n "$MANAGED" ] && [[ "$1" = tunnel || "$1" = bridge ]]; then
+        b2_write_pid "$MANAGED/$1.pid" "$2" || die "could not track $1"
+    fi
+}
 show_logs() {
     local f
     for f in tunnel bridge tap relay radar mount; do
@@ -195,9 +171,11 @@ say "tunnel 127.0.0.1:$B2_LOCAL_PORT -> pc4 127.0.0.1:$REMOTE_PORT"
 
 CYCLONEDDS_URI="file://$LO_XML" "$BRIDGE" -c "$RT/bridge.json5" > "$LOG_DIR/remote_b2_bridge.log" 2>&1 &
 started bridge $!
-( bridge_env && exec python3 -m b2_radar.b2_live_pose tap --ros-args -p max_rate_hz:="$POSE_RATE_HZ.0" ) > "$RT/pose.fifo" 2> "$LOG_DIR/remote_b2_tap.log" &
+( bridge_env && exec python3 -m b2_radar.b2_live_pose tap --ros-args \
+    -p max_rate_hz:="$POSE_RATE_HZ.0" -p include_sport_state:=true ) > "$RT/pose.fifo" 2> "$LOG_DIR/remote_b2_tap.log" &
 started tap $!
-( operator_env && exec python3 -m b2_radar.b2_live_pose relay --ros-args -p zero_z:=true ) < "$RT/pose.fifo" > "$LOG_DIR/remote_b2_relay.log" 2>&1 &
+( operator_env unitree && exec python3 -m b2_radar.b2_live_pose relay --ros-args \
+    -p zero_z:=true -p publish_sport_state:=true ) < "$RT/pose.fifo" > "$LOG_DIR/remote_b2_relay.log" 2>&1 &
 started relay $!
 stamp_opt=(); [ "$RADAR_KEEP_STAMP" = 1 ] && stamp_opt=(--keep-stamp)
 ( operator_env && exec python3 -m b2_radar.cloud_relay --from-domain "$BRIDGE_DOMAIN" \
@@ -246,22 +224,34 @@ if [ -n "$CHECK_S" ]; then
 fi
 
 cat <<EOF
-[remote-b2] Running. Operator panel, in another terminal from $RIGSA_REPO:
+[remote-b2] Running. Detector, event log and panel, in another terminal from $RIGSA_REPO
+[remote-b2] (or start everything with scripts/b2 up):
     source /opt/ros/humble/setup.bash && source install/setup.bash
+    source "$UNITREE_SETUP"
     export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp CYCLONEDDS_URI=file://$LO_XML
     export ROS_DOMAIN_ID=$OPERATOR_DOMAIN ROS_LOCALHOST_ONLY=0
-    ros2 run rigsa_alpha operator_panel --ros-args -p real_b2:=true
+    ros2 launch rigsa_alpha real_b2.launch.py
 [remote-b2] Ctrl+C here stops the tunnel, bridge and relays.
 EOF
 
 # ---- supervise: any process down or window closed -> stop everything
 last_check=$SECONDS
+last_pose_check=$SECONDS
 radar_seen=0
 while true; do
     all_alive "unexpectedly"
     if [ $radar_seen = 0 ] && grep -q 'Relaying radar clouds' "$LOG_DIR/remote_b2_radar.log" 2>/dev/null; then
         radar_seen=1
         say "radar: clouds arriving on /radar/live_points"
+    fi
+    if [ -n "$MANAGED" ] && (( SECONDS - last_pose_check >= 10 )); then
+        # A live process is not enough: distinguish fresh TF stamps from tf2_echo
+        # repeatedly displaying one cached transform after the mirror stalls.
+        pose_times=$(operator_env &&
+            timeout --foreground 6s stdbuf -oL /opt/ros/humble/lib/tf2_ros/tf2_echo map base_link 2>/dev/null |
+            grep '^At time ' | sort -u)
+        [ "$(grep -c . <<< "$pose_times")" -ge 2 ] || die "B2 pose stalled; check the RIGSA mirror and access window"
+        last_pose_check=$SECONDS
     fi
     if (( SECONDS - last_check >= WINDOW_CHECK_S )); then
         last_check=$SECONDS

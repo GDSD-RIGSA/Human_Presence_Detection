@@ -9,9 +9,10 @@
 #   unitree_ws/  unitree_go messages only (unitree_ros2), built for Humble: the pose tap decodes
 #                rt/sportmodestate with them.
 # Every download is pinned by version and SHA-256. Re-running skips what is already installed.
-set -euo pipefail
-
-: "${RIGSA_REMOTE_DIR:=$HOME/.local/share/rigsa-remote-b2}"
+set -e -o pipefail
+# shellcheck source=/dev/null
+source "$(dirname "${BASH_SOURCE[0]}")/b2_common.sh"
+set -u
 
 ZENOH_VER=1.10.2
 ZENOH_ZIP=zenoh-plugin-dds-$ZENOH_VER-x86_64-unknown-linux-gnu-standalone.zip
@@ -85,4 +86,4 @@ else
             --event-handlers console_cohesion-
     ) || die "unitree_go build failed"
 fi
-echo "Done. Start the remote read with: scripts/run_remote_b2.sh --check"
+echo "Done. Start the real B2 session with: scripts/b2 up"

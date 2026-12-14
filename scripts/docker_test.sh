@@ -22,7 +22,7 @@ docker run --rm --network "$NET" -v "$REPO:/repo:ro" \
     -e RIGSA_TEST_DSN="host=$PG port=5432 dbname=rigsa user=rigsa password=rigsa" \
     "$IMAGE" bash -c '
         set -e
-        mkdir -p /ws && cp -r /repo/src /repo/bags /ws/ && cd /ws
+        mkdir -p /ws && cp -r /repo/src /repo/bags /repo/scripts /ws/ && cd /ws
         source /opt/ros/humble/setup.bash
         colcon build --packages-select b2_radar rigsa_alpha
         source install/setup.bash

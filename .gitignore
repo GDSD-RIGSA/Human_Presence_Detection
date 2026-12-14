@@ -3,6 +3,10 @@ build/
 install/
 log/
 
+# Operator settings written by scripts/b2 set and the Settings tab
+local.env
+local.env.lock
+
 # Python
 __pycache__/
 .pytest_cache/
