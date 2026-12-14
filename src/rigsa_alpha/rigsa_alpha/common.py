@@ -1,6 +1,7 @@
 """Helpers shared by the RIGSA alpha nodes: map loading, PointCloud2 packing/unpacking, poses."""
 import math
 import os
+from array import array
 
 import numpy as np
 from sensor_msgs.msg import PointCloud2, PointField
@@ -50,18 +51,21 @@ def load_map(yaml_path):
     return w, h, float(meta['resolution']), origin, np.flipud(grid)
 
 
-def make_cloud(points, stamp, frame=RADAR_FRAME):
-    """points: (N, 5) float array with columns CLOUD_FIELDS."""
-    pts = np.asarray(points, dtype=np.float32).reshape(-1, len(CLOUD_FIELDS))
+def make_cloud(points, stamp, frame=RADAR_FRAME, *, fields=CLOUD_FIELDS):
+    """Pack a float32 point array with the given column names."""
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, len(fields))
     msg = PointCloud2()
     msg.header.frame_id = frame
     msg.header.stamp = stamp
     msg.height, msg.width = 1, len(pts)
     msg.fields = [PointField(name=n, offset=4 * k, datatype=PointField.FLOAT32, count=1)
-                  for k, n in enumerate(CLOUD_FIELDS)]
-    msg.is_bigendian, msg.point_step, msg.is_dense = False, 4 * len(CLOUD_FIELDS), True
+                  for k, n in enumerate(fields)]
+    msg.is_bigendian, msg.point_step, msg.is_dense = False, 4 * len(fields), True
     msg.row_step = msg.point_step * len(pts)
-    msg.data = pts.tobytes()
+    # ROS accepts an unsigned-byte array directly, without scanning every byte in Python.
+    data = array('B')
+    data.frombytes(memoryview(np.ascontiguousarray(pts).reshape(-1)).cast('B'))
+    msg.data = data
     return msg
 
 
